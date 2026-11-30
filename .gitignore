@@ -60,11 +60,13 @@ book-share-history.json
 github-sync-transfers/
 github-sync-chunks/
 
-# Xcode user state and local build products (keep shared scheme / Package.resolved)
+# Xcode user state, local build products and downloaded iOS runtime
 **/xcuserdata/
 **/*.xcuserstate
 ios/DerivedData/
 ios/build/
+/ios/OnnxRuntimeBindings/onnxruntime.xcframework.zip
+/ios/OnnxRuntimeBindings/.download-*/
 *.mobileprovision
 *.p12
 

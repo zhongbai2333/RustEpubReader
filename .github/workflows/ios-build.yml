@@ -67,16 +67,9 @@ jobs:
             - uses: ./.github/actions/prepare-ios
               with:
                   cache-scope: simulator
-            - name: Resolve pinned Swift dependencies
-              run: |
-                  mkdir -p target/ios-ci/logs
-                  xcodebuild -resolvePackageDependencies \
-                    -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
-                    -clonedSourcePackagesDirPath target/ios-ci/Packages \
-                    -onlyUsePackageVersionsFromResolvedFile 2>&1 | tee target/ios-ci/logs/packages.log
-
             - name: Build Apple Silicon simulator application
               run: |
+                  mkdir -p target/ios-ci/logs
                   xcodebuild -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
                     -configuration Debug -sdk iphonesimulator \
                     -destination 'generic/platform=iOS Simulator' \
@@ -120,16 +113,9 @@ jobs:
             - uses: ./.github/actions/prepare-ios
               with:
                   cache-scope: device
-            - name: Resolve pinned Swift dependencies
-              run: |
-                  mkdir -p target/ios-ci/logs
-                  xcodebuild -resolvePackageDependencies \
-                    -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
-                    -clonedSourcePackagesDirPath target/ios-ci/Packages \
-                    -onlyUsePackageVersionsFromResolvedFile 2>&1 | tee target/ios-ci/logs/packages.log
-
             - name: Archive unsigned iPhone / iPad Release
               run: |
+                  mkdir -p target/ios-ci/logs
                   xcodebuild -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
                     -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
                     -clonedSourcePackagesDirPath target/ios-ci/Packages \

@@ -41,6 +41,26 @@ const VOLUME_OPTIONS: &[(i32, &str)] = &[
     (50, "+50%"),
 ];
 
+fn escape_ssml_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\u{0}'..='\u{8}'
+            | '\u{B}'..='\u{C}'
+            | '\u{E}'..='\u{1F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}' => {
+                escaped.push(' ');
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
 fn page_for_block(ranges: &[(usize, usize)], block: usize, dual_column: bool) -> Option<usize> {
     ranges
         .iter()
@@ -580,7 +600,10 @@ impl ReaderApp {
                 config.rate = rate;
                 config.volume = volume;
                 let mut tts = msedge_tts::tts::client::connect()?;
-                let audio = tts.synthesize(&text, &config)?;
+                let audio = tts.synthesize(&escape_ssml_text(&text), &config)?;
+                if audio.audio_bytes.is_empty() {
+                    return Err("Speech service returned no audio".into());
+                }
                 Ok(audio.audio_bytes)
             })();
 
@@ -678,8 +701,16 @@ impl ReaderApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_readable_block, page_for_block, text_from_char};
+    use super::{escape_ssml_text, next_readable_block, page_for_block, text_from_char};
     use reader_core::epub::ContentBlock;
+
+    #[test]
+    fn escapes_book_text_for_ssml() {
+        assert_eq!(
+            escape_ssml_text("中 & < > \"quote\"\u{b}文\n🙂"),
+            "中 &amp; &lt; &gt; \"quote\" 文\n🙂"
+        );
+    }
 
     #[test]
     fn maps_blocks_to_single_and_dual_pages() {

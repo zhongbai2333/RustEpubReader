@@ -19,6 +19,7 @@ the global toolchain. A rustup toolchain with the target installed uses normal
 Cargo instead. Debug uses dev profile; Release uses release profile.
 
 ```sh
+python3 ios/scripts/prepare-onnxruntime.py
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
   -configuration Debug -sdk iphonesimulator \
@@ -36,7 +37,8 @@ ios/scripts/check-contents.sh
 ios/scripts/check-i18n.sh
 ```
 
-Open the project, choose ReaderPreview and an iPhone/iPad simulator, then Run.
+Prepare the ONNX Runtime archive with the command above, then open the project,
+choose ReaderPreview and an iPhone/iPad simulator, and run the app.
 Simulator builds use Xcode's local ad-hoc signing and own application/Keychain
 access-group entitlements; disabling simulator signing prevents Keychain access.
 Physical installation requires the user's Apple signing team. No signing secrets,
@@ -47,7 +49,8 @@ App Store upload or TestFlight setup are included.
 `.github/workflows/ios-build.yml` runs on the Apple Silicon `macos-26` runner
 with Xcode 26.4.1 selected explicitly. Rustup installs both iOS target standard
 libraries; the build phase preserves that toolchain instead of preferring
-Homebrew Rust. The shared scheme and pinned `Package.resolved` must be committed.
+Homebrew Rust. The simulator and device jobs verify the ONNX Runtime archive
+before invoking Xcode, including when the archive is restored from cache.
 
 The workflow runs three build/check jobs independently: core/bridge tests plus
 seven host logic-check groups, one ad-hoc signed simulator application build,

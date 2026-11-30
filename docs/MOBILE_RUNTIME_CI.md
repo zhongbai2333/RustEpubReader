@@ -55,6 +55,7 @@ With full Xcode and the Rust iOS simulator target installed, build the local
 XCTest products in a dedicated output directory:
 
 ```sh
+python3 ios/scripts/prepare-onnxruntime.py
 xcodebuild -project ios/RustEpubReader.xcodeproj -scheme ReaderUITests \
   -configuration Debug -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' \

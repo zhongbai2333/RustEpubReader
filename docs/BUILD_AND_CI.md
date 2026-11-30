@@ -11,13 +11,14 @@
 | `pr-review.yml`: `run-build` label | Reuses all three builds for the PR head SHA |
 | `release.yml`: `v*` tag or manual tag | Requires all three builds; publishes desktop/Android packages and the unsigned iOS IPA; signing instructions appear in the release notes. Checksums, build information and iOS simulator/archive artifacts remain in Actions |
 
-Both `ios/**` and `ios-bridge/**` trigger CI. Shared Swift scheme and
-`Package.resolved` belong in Git; local Xcode user state and runtime data do not.
+Both `ios/**` and `ios-bridge/**` trigger CI. The shared Xcode scheme and local
+ONNX Runtime binding sources belong in Git. The ONNX Runtime XCFramework is
+downloaded from NuGet and verified before Xcode runs.
 
 ## Build caches
 
 Actions restores Cargo downloads and compiled dependencies, Gradle downloads,
-Swift packages and the pinned `cargo-ndk` executable. Rust build caches are
+the ONNX Runtime XCFramework and the pinned `cargo-ndk` executable. Rust build caches are
 separate for each host architecture, compiler and build role or target. The
 iOS host checks, simulator and device builds share package downloads but keep
 their compiled Rust artifacts separate. Cache paths exclude test reports,

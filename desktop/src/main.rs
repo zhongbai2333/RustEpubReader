@@ -165,6 +165,10 @@ fn startup_open_path_from_process_args() -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result {
+    // The reader's HTTP client enables ring and msedge-tts enables AWS-LC.
+    // The speech client relies on a process-wide rustls provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     #[cfg(feature = "performance-checks")]
     let shelf_boot = (std::time::Instant::now(), reader_core::diagnostics::rss());
     #[cfg(feature = "performance-checks")]
