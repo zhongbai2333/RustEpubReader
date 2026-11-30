@@ -89,9 +89,9 @@ fn entire_real_book_keeps_legacy_chapter_block_and_scalar_coordinates() {
     assert_eq!(old.chapters.len(), lazy.chapters.len());
     let mut blocks = 0;
     let mut characters = 0;
-    for index in 0..old.chapters.len() {
+    for (index, chapter) in old.chapters.iter().enumerate() {
         let actual = lazy.chapter(index).unwrap();
-        let reference = Sha256::digest(serde_json::to_vec(&old.chapters[index]).unwrap());
+        let reference = Sha256::digest(serde_json::to_vec(chapter).unwrap());
         let observed = Sha256::digest(serde_json::to_vec(&*actual).unwrap());
         assert_eq!(reference, observed, "canonical chapter {index}");
         blocks += actual.blocks.len();
