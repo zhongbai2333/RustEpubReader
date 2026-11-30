@@ -38,8 +38,10 @@ fn excerpt(chapter: &Chapter, highlight: &Highlight) -> Result<String, String> {
         return Err("Highlight is outside the exported chapter".into());
     }
     let mut parts = Vec::new();
-    for index in highlight.start_block..=highlight.end_block {
-        let text = text(&chapter.blocks[index]);
+    let blocks = &chapter.blocks[highlight.start_block..=highlight.end_block];
+    for (offset, block) in blocks.iter().enumerate() {
+        let index = highlight.start_block + offset;
+        let text = text(block);
         let count = text.chars().count();
         let start = if index == highlight.start_block {
             highlight.start_offset
