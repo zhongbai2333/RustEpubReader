@@ -159,20 +159,17 @@ impl ReaderApp {
                     return;
                 }
             }
-            for index in start..end {
+            for (index, chapter) in book.chapters.iter_mut().enumerate().take(end).skip(start) {
                 let events = self.native_events.entry(index).or_default();
                 let signature = (self.css_policy, self.scripts_enabled, events.len());
                 if self.native_applied.get(&index) != Some(&signature) {
-                    let previous: Vec<_> = book.chapters[index]
+                    let previous: Vec<_> = chapter
                         .blocks
                         .iter()
                         .map(ContentBlock::native_style)
                         .collect();
-                    let errors = book.chapters[index].apply_presentation(
-                        self.css_policy,
-                        self.scripts_enabled,
-                        events,
-                    );
+                    let errors =
+                        chapter.apply_presentation(self.css_policy, self.scripts_enabled, events);
                     if !errors.is_empty() {
                         eprintln!(
                             "Publication script disabled for chapter {index}: {}",
@@ -181,7 +178,7 @@ impl ReaderApp {
                     }
                     self.reader_render_blocks = None;
                     self.native_applied.insert(index, signature);
-                    let changed = book.chapters[index]
+                    let changed = chapter
                         .blocks
                         .iter()
                         .map(ContentBlock::native_style)

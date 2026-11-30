@@ -464,8 +464,7 @@ pub(crate) fn prefetch(
         .entries
         .retain(|_, entry| entry.source.strong_count() > 0);
     for &(start, end) in ranges.iter().skip(page.saturating_sub(1)).take(4) {
-        for index in start..end.min(ch.blocks.len()) {
-            let block = &ch.blocks[index];
+        for (index, block) in ch.blocks.iter().enumerate().take(end).skip(start) {
             let images = media_for(BlockKey::new(chapter, index));
             let primary = if let ContentBlock::Image { data, .. } = block {
                 Some(data)
