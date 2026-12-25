@@ -99,104 +99,6 @@ fn specimen(ui: &mut egui::Ui, font: &DownloadFont) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn imported_invalid_font_leaves_no_files() {
-        let source = tempfile::tempdir().unwrap();
-        let destination = tempfile::tempdir().unwrap();
-        let invalid = source.path().join("invalid.ttf");
-        std::fs::write(&invalid, b"not a font").unwrap();
-        assert!(import_font(&invalid, destination.path()).is_err());
-        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
-    }
-    #[test]
-    fn every_catalog_face_has_a_decodable_desktop_preview() {
-        for font in catalog() {
-            let bytes = preview_bytes(&font.id)
-                .unwrap_or_else(|| panic!("Missing preview for {}", font.id));
-            image::load_from_memory(bytes)
-                .unwrap_or_else(|e| panic!("Invalid preview for {}: {e}", font.id));
-        }
-    }
-    #[test]
-    #[ignore = "requires downloaded fonts in READER_FONT_FIXTURES"]
-    fn catalog_artifacts_match_native_faces() {
-        let directory = std::env::var("READER_FONT_FIXTURES")
-            .expect("set READER_FONT_FIXTURES to the font directory");
-        for font in catalog() {
-            let bytes = std::fs::read(Path::new(&directory).join(&font.filename)).unwrap();
-            assert_eq!(bytes.len() as u64, font.bytes);
-            assert_eq!(hex::encode(Sha256::digest(&bytes)), font.sha256);
-            let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-            assert!(
-                face.names()
-                    .into_iter()
-                    .any(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
-                        && n.to_string().as_deref() == Some(&font.postscript)),
-                "{}",
-                font.id
-            );
-            assert!(face.glyph_index('A').is_some());
-            if font.language == "zh" {
-                assert!(face.glyph_index('汉').is_some() || face.glyph_index('漢').is_some());
-            }
-            assert!(
-                (350..=500).contains(&face.weight().to_number()),
-                "{} is not a regular face",
-                font.id
-            );
-        }
-        let source = Path::new(&directory).join("atkinson-hyperlegible.ttf");
-        let data = tempfile::tempdir().unwrap();
-        let imports = data.path().join("fonts/imports");
-        import_font(&source, &imports).unwrap();
-        import_font(&source, &imports).unwrap();
-        assert_eq!(std::fs::read_dir(&imports).unwrap().count(), 2);
-        let mut names = Vec::new();
-        let mut paths = HashMap::new();
-        add_imported(data.path().to_str().unwrap(), &mut names, &mut paths);
-        assert_eq!(names.len(), 1);
-        assert!(paths[&names[0]].load().is_some());
-    }
-    #[test]
-    fn failed_downloads_preserve_existing_font_and_remove_temporary_files() {
-        for (body, expected, checksum) in [
-            (b"bad".to_vec(), 3, "0".repeat(64)),
-            (b"too long".to_vec(), 3, "0".repeat(64)),
-            (
-                b"not a font".to_vec(),
-                10,
-                hex::encode(Sha256::digest(b"not a font")),
-            ),
-        ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/font", listener.local_addr().unwrap());
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = stream.read(&mut [0u8; 2048]);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(&body);
-            });
-            let root = tempfile::tempdir().unwrap();
-            let mut font = catalog()[0].clone();
-            font.url = url;
-            font.bytes = expected;
-            font.sha256 = checksum;
-            let destination = root.path().join(&font.filename);
-            std::fs::write(&destination, b"original font").unwrap();
-            assert!(download(&font, root.path(), |_| {}).is_err());
-            server.join().unwrap();
-            assert_eq!(std::fs::read(destination).unwrap(), b"original font");
-            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
-        }
-    }
-}
 fn catalog() -> &'static [DownloadFont] {
     static CATALOG: OnceLock<Vec<DownloadFont>> = OnceLock::new();
     CATALOG.get_or_init(|| {
@@ -733,5 +635,104 @@ impl ReaderApp {
                     });
             });
         ui.ctx().data_mut(|d| d.insert_temp(id, view));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn imported_invalid_font_leaves_no_files() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let invalid = source.path().join("invalid.ttf");
+        std::fs::write(&invalid, b"not a font").unwrap();
+        assert!(import_font(&invalid, destination.path()).is_err());
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn every_catalog_face_has_a_decodable_desktop_preview() {
+        for font in catalog() {
+            let bytes = preview_bytes(&font.id)
+                .unwrap_or_else(|| panic!("Missing preview for {}", font.id));
+            image::load_from_memory(bytes)
+                .unwrap_or_else(|e| panic!("Invalid preview for {}: {e}", font.id));
+        }
+    }
+    #[test]
+    #[ignore = "requires downloaded fonts in READER_FONT_FIXTURES"]
+    fn catalog_artifacts_match_native_faces() {
+        let directory = std::env::var("READER_FONT_FIXTURES")
+            .expect("set READER_FONT_FIXTURES to the font directory");
+        for font in catalog() {
+            let bytes = std::fs::read(Path::new(&directory).join(&font.filename)).unwrap();
+            assert_eq!(bytes.len() as u64, font.bytes);
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), font.sha256);
+            let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+            assert!(
+                face.names()
+                    .into_iter()
+                    .any(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                        && n.to_string().as_deref() == Some(&font.postscript)),
+                "{}",
+                font.id
+            );
+            assert!(face.glyph_index('A').is_some());
+            if font.language == "zh" {
+                assert!(face.glyph_index('汉').is_some() || face.glyph_index('漢').is_some());
+            }
+            assert!(
+                (350..=500).contains(&face.weight().to_number()),
+                "{} is not a regular face",
+                font.id
+            );
+        }
+        let source = Path::new(&directory).join("atkinson-hyperlegible.ttf");
+        let data = tempfile::tempdir().unwrap();
+        let imports = data.path().join("fonts/imports");
+        import_font(&source, &imports).unwrap();
+        import_font(&source, &imports).unwrap();
+        assert_eq!(std::fs::read_dir(&imports).unwrap().count(), 2);
+        let mut names = Vec::new();
+        let mut paths = HashMap::new();
+        add_imported(data.path().to_str().unwrap(), &mut names, &mut paths);
+        assert_eq!(names.len(), 1);
+        assert!(paths[&names[0]].load().is_some());
+    }
+    #[test]
+    fn failed_downloads_preserve_existing_font_and_remove_temporary_files() {
+        for (body, expected, checksum) in [
+            (b"bad".to_vec(), 3, "0".repeat(64)),
+            (b"too long".to_vec(), 3, "0".repeat(64)),
+            (
+                b"not a font".to_vec(),
+                10,
+                hex::encode(Sha256::digest(b"not a font")),
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/font", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 2048]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+            let root = tempfile::tempdir().unwrap();
+            let mut font = catalog()[0].clone();
+            font.url = url;
+            font.bytes = expected;
+            font.sha256 = checksum;
+            let destination = root.path().join(&font.filename);
+            std::fs::write(&destination, b"original font").unwrap();
+            assert!(download(&font, root.path(), |_| {}).is_err());
+            server.join().unwrap();
+            assert_eq!(std::fs::read(destination).unwrap(), b"original font");
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        }
     }
 }

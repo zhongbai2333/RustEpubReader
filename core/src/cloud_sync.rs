@@ -185,6 +185,110 @@ pub fn latest_progress(
         .collect()
 }
 
+/// Device-local journal shared by desktop and mobile adapters. Never contains a token.
+#[derive(Serialize, Deserialize)]
+pub struct SyncJournal {
+    pub own: DeviceSnapshot,
+    pub seen: std::collections::BTreeSet<String>,
+    pub applied: BTreeMap<String, u64>,
+}
+impl SyncJournal {
+    // Reading edits need only the durable journal and the current book. A sync
+    // snapshot additionally reconciles history, lifecycle and activity below.
+    pub(crate) fn load_saved(data_dir: &str, device_id: &str) -> Self {
+        use std::io::Read;
+        let path = std::path::Path::new(data_dir).join("github-sync-local.json");
+        let loaded = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() > 4 * 1024 * 1024 {
+                    return None;
+                }
+                serde_json::from_slice::<Self>(&bytes).ok()
+            })
+            .filter(|j| j.own.device_id == device_id && j.own.validate().is_ok());
+        loaded.unwrap_or_else(|| Self {
+            own: DeviceSnapshot::new(device_id.into()),
+            seen: Default::default(),
+            applied: Default::default(),
+        })
+    }
+
+    pub fn load(data_dir: &str, device_id: &str) -> Self {
+        let mut journal = Self::load_saved(data_dir, device_id);
+        if journal.own.progress.is_empty() {
+            if let Ok(library) = crate::library::Library::read_snapshot(data_dir) {
+                for entry in &library.books {
+                    journal.seed_entry(data_dir, entry);
+                }
+            }
+        }
+        journal.capture_recent(data_dir);
+        if let Ok(archive) = crate::library::archive::ArchiveStore::load(data_dir) {
+            crate::library::archive::merge_states(&mut journal.own.lifecycle, &archive.states());
+        }
+        if let Ok(activity) = crate::reading_activity::export(data_dir, device_id) {
+            for (hash, value) in activity {
+                journal.own.activity.entry(hash).or_default().merge(&value);
+            }
+        }
+        journal
+    }
+    pub fn save(&self, data_dir: &str) -> Result<(), String> {
+        self.own.validate()?;
+        let path = std::path::Path::new(data_dir).join("github-sync-local.json");
+        let temporary = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(self).map_err(|_| "Cannot encode local journal")?;
+        std::fs::write(&temporary, bytes)
+            .and_then(|_| std::fs::rename(&temporary, path))
+            .map_err(|_| "Cannot save local sync journal".into())
+    }
+    pub fn record(&mut self, progress: ProgressEntry) -> bool {
+        let hash = progress.book_hash.clone();
+        if self
+            .own
+            .progress
+            .get(&hash)
+            .is_some_and(|old| crate::cloud_progress::same_position(old, &progress))
+        {
+            return false;
+        }
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let event_ms = if progress.timestamp < 100_000_000_000 {
+            progress
+                .timestamp
+                .saturating_mul(1000)
+                .saturating_add(wall % 1000)
+        } else {
+            progress.timestamp
+        };
+        let previous = self.own.progress_version(&hash);
+        let modified_ms = if previous.legacy {
+            event_ms
+        } else {
+            event_ms.max(previous.modified_ms.saturating_add(1))
+        };
+        self.own.progress_versions.insert(
+            hash.clone(),
+            crate::cloud_progress::ProgressVersion {
+                modified_ms,
+                device: self.own.device_id.clone(),
+                legacy: false,
+            },
+        );
+        self.seen.insert(hash.clone());
+        self.own.progress.insert(hash, progress);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,109 +406,5 @@ mod tests {
         assert_eq!(journal.own.progress[&"a".repeat(64)].chapter, 2);
         assert_eq!(journal.own.progress[&"a".repeat(64)].timestamp, 20);
         assert!(journal.own.progress_version(&"a".repeat(64)).modified_ms > 20_000);
-    }
-}
-
-/// Device-local journal shared by desktop and mobile adapters. Never contains a token.
-#[derive(Serialize, Deserialize)]
-pub struct SyncJournal {
-    pub own: DeviceSnapshot,
-    pub seen: std::collections::BTreeSet<String>,
-    pub applied: BTreeMap<String, u64>,
-}
-impl SyncJournal {
-    // Reading edits need only the durable journal and the current book. A sync
-    // snapshot additionally reconciles history, lifecycle and activity below.
-    pub(crate) fn load_saved(data_dir: &str, device_id: &str) -> Self {
-        use std::io::Read;
-        let path = std::path::Path::new(data_dir).join("github-sync-local.json");
-        let loaded = std::fs::File::open(path)
-            .ok()
-            .and_then(|file| {
-                let mut bytes = Vec::new();
-                file.take(4 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() > 4 * 1024 * 1024 {
-                    return None;
-                }
-                serde_json::from_slice::<Self>(&bytes).ok()
-            })
-            .filter(|j| j.own.device_id == device_id && j.own.validate().is_ok());
-        loaded.unwrap_or_else(|| Self {
-            own: DeviceSnapshot::new(device_id.into()),
-            seen: Default::default(),
-            applied: Default::default(),
-        })
-    }
-
-    pub fn load(data_dir: &str, device_id: &str) -> Self {
-        let mut journal = Self::load_saved(data_dir, device_id);
-        if journal.own.progress.is_empty() {
-            if let Ok(library) = crate::library::Library::read_snapshot(data_dir) {
-                for entry in &library.books {
-                    journal.seed_entry(data_dir, entry);
-                }
-            }
-        }
-        journal.capture_recent(data_dir);
-        if let Ok(archive) = crate::library::archive::ArchiveStore::load(data_dir) {
-            crate::library::archive::merge_states(&mut journal.own.lifecycle, &archive.states());
-        }
-        if let Ok(activity) = crate::reading_activity::export(data_dir, device_id) {
-            for (hash, value) in activity {
-                journal.own.activity.entry(hash).or_default().merge(&value);
-            }
-        }
-        journal
-    }
-    pub fn save(&self, data_dir: &str) -> Result<(), String> {
-        self.own.validate()?;
-        let path = std::path::Path::new(data_dir).join("github-sync-local.json");
-        let temporary = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(self).map_err(|_| "Cannot encode local journal")?;
-        std::fs::write(&temporary, bytes)
-            .and_then(|_| std::fs::rename(&temporary, path))
-            .map_err(|_| "Cannot save local sync journal".into())
-    }
-    pub fn record(&mut self, progress: ProgressEntry) -> bool {
-        let hash = progress.book_hash.clone();
-        if self
-            .own
-            .progress
-            .get(&hash)
-            .is_some_and(|old| crate::cloud_progress::same_position(old, &progress))
-        {
-            return false;
-        }
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let event_ms = if progress.timestamp < 100_000_000_000 {
-            progress
-                .timestamp
-                .saturating_mul(1000)
-                .saturating_add(wall % 1000)
-        } else {
-            progress.timestamp
-        };
-        let previous = self.own.progress_version(&hash);
-        let modified_ms = if previous.legacy {
-            event_ms
-        } else {
-            event_ms.max(previous.modified_ms.saturating_add(1))
-        };
-        self.own.progress_versions.insert(
-            hash.clone(),
-            crate::cloud_progress::ProgressVersion {
-                modified_ms,
-                device: self.own.device_id.clone(),
-                legacy: false,
-            },
-        );
-        self.seen.insert(hash.clone());
-        self.own.progress.insert(hash, progress);
-        true
     }
 }
