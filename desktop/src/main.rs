@@ -206,6 +206,7 @@ fn main() -> eframe::Result {
     let startup_open_path = startup_open_path_from_process_args();
 
     let viewport = egui::ViewportBuilder::default()
+        .with_transparent(true)
         .with_inner_size([1200.0, 800.0])
         .with_min_inner_size([600.0, 400.0]);
     #[cfg(debug_assertions)]
@@ -224,6 +225,10 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
+        // Keep an alpha-capable GL surface for floating mode, but let AppKit
+        // create an opaque main window with its normal title bar background.
+        #[cfg(target_os = "macos")]
+        window_builder: Some(Box::new(|window| window.with_transparent(false))),
         ..Default::default()
     };
     eframe::run_native(

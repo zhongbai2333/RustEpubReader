@@ -57,6 +57,7 @@ impl Manifest {
         Ok(())
     }
 }
+#[cfg(any(feature = "github-sync", test))]
 /// Authenticate the bounded manifest before accepting a large anonymous body.
 pub fn inspect_prefix(prefix: &[u8], ticket: &Ticket) -> Result<Option<u64>, String> {
     if prefix.len() < 9 {
@@ -203,6 +204,7 @@ pub struct Package {
     pub _scratch: Scratch,
     pub path: PathBuf,
     pub key: [u8; 32],
+    #[cfg(any(feature = "github-sync", test))]
     pub manifest: Manifest,
 }
 pub struct Received {
@@ -325,6 +327,7 @@ pub fn prepare(root: &str, ids: &[String], work: &Arc<Work>) -> Result<Package, 
         _scratch: scratch,
         path,
         key,
+        #[cfg(any(feature = "github-sync", test))]
         manifest,
     })
 }

@@ -1,5 +1,6 @@
 package com.zhongbai233.epub.reader.ui.reader
 
+import com.zhongbai233.epub.reader.csc.CscBlockCorrection
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -62,7 +63,6 @@ import eu.wewox.pagecurl.page.rememberPageCurlState
 import kotlin.math.absoluteValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
@@ -140,7 +140,8 @@ internal fun PageModeContent(
     val screenHeightDp = configuration.screenHeightDp.dp
     val screenWidthDp = configuration.screenWidthDp.dp
     // 按屏幕比例计算边距，适配不同尺寸设备
-    val isTwoColumn = readerColumnCount(screenWidthDp.value, forceSingleColumn) == 2
+    val columnCount = readerColumnCount(screenWidthDp.value, forceSingleColumn)
+    val isTwoColumn = columnCount == 2
     val hPaddingDp = screenWidthDp * 0.065f // 左右各约 6.5%
     val topPaddingDp = READER_VERTICAL_PADDING
     val bottomPaddingDp = READER_VERTICAL_PADDING
@@ -158,7 +159,7 @@ internal fun PageModeContent(
     val showChapterTitle = remember(chapter) { shouldRenderChapterTitle(chapter) }
     val paginationCache=remember { PageLayoutCache(PAGINATION_CACHE_MAX_SIZE) }
     val layoutTag="$fontSize-${availableHeightDp.value}-${contentWidthDp.value}-$lineSpacing-$paraSpacing-$textIndent-$titleFontScale-${fontFamily.hashCode()}-${latinFamily.hashCode()}"
-    val pages=key(chapter,currentChapter,layoutTag) {
+    val pages=key(chapter,currentChapter,layoutTag,columnCount) {
         val prepared by produceState<List<List<PaginatedBlock>>>(paginationCache.get(currentChapter,chapter,layoutTag) ?: emptyList()) {
             value=withContext(Dispatchers.Default) {
                 val backgroundMeasurer=androidx.compose.ui.text.TextMeasurer(fontResolver,density,layoutDirection,cacheSize=16)
@@ -168,8 +169,8 @@ internal fun PageModeContent(
                 coroutineContext.ensureActive()
                 // Prepare only the restored visible leaf/spread; neighbours are optional warmup.
                 val first=measured.indexOfFirst {page->page.any {it.sourceBlockIndex==initialBlock}}.let {if(it>=0) it else measured.lastIndex.coerceAtLeast(0)}
-                val begin=if(isTwoColumn) first/2*2 else first
-                measured.drop(begin).take(if(isTwoColumn) 2 else 1).flatten().mapNotNull {it.block as? ContentBlock.Image}
+                val begin = first / columnCount * columnCount
+                measured.subList(begin, minOf(begin + columnCount, measured.size)).flatten().mapNotNull {it.block as? ContentBlock.Image}
                     .distinctBy {it.data}.forEach {ReaderImageCache.load(it.data)?.prepareToDraw()}
                 coroutineContext.ensureActive()
                 paginationCache.put(currentChapter,chapter,layoutTag,measured)
@@ -185,10 +186,7 @@ internal fun PageModeContent(
     val preparedCallback by rememberUpdatedState(onContentPrepared)
     LaunchedEffect(pages, positionRevision) { withFrameNanos { }; withFrameNanos { }; preparedCallback() }
 
-    val pairedPages =
-        remember(pages, isTwoColumn) {
-            if (isTwoColumn) pages.chunked(2) else pages.map { listOf(it) }
-        }
+    val spreadCount = (pages.size + columnCount - 1) / columnCount
 
     // 预加载相邻章节，消除跨章翻页时的白屏闪烁
     LaunchedEffect(
@@ -222,7 +220,7 @@ internal fun PageModeContent(
     val hasNextChapter = currentChapter < totalChapters - 1
     val leadingVirtual = if (hasPrevChapter) 1 else 0
     val trailingVirtual = if (hasNextChapter) 1 else 0
-    val totalSlots = (pairedPages.size + leadingVirtual + trailingVirtual).coerceAtLeast(1)
+    val totalSlots = (spreadCount + leadingVirtual + trailingVirtual).coerceAtLeast(1)
 
     fun slotForBlock(block: Int, offset:Int = initialCharOffset): Int {
         val target = block.coerceIn(0, chapter.blocks.lastIndex.coerceAtLeast(0))
@@ -232,21 +230,20 @@ internal fun PageModeContent(
                     page.any { it.sourceBlockIndex == target && it.sourceCharOffset <= offset }
                 }
                 .let { if (it >= 0) it else pages.lastIndex.coerceAtLeast(0) }
-        val pairedIndex = if (isTwoColumn) pageIndex / 2 else pageIndex
+        val pairedIndex = pageIndex / columnCount
         return (leadingVirtual + pairedIndex).coerceIn(0, totalSlots - 1)
     }
 
     fun blockForSlot(slot: Int): Int {
         val pairedIndex =
-            (slot - leadingVirtual).coerceIn(0, pairedPages.lastIndex.coerceAtLeast(0))
-        val firstPageIndex = if (isTwoColumn) pairedIndex * 2 else pairedIndex
+            (slot - leadingVirtual).coerceIn(0, (spreadCount - 1))
+        val firstPageIndex = pairedIndex * columnCount
         return pages.getOrNull(firstPageIndex)?.firstOrNull()?.sourceBlockIndex
-            ?: 0.coerceIn(0, chapter.blocks.lastIndex.coerceAtLeast(0))
+            ?: 0
     }
 
     val pagerState = rememberPagerState(pageCount = { totalSlots })
     val pageCurlState = rememberPageCurlState()
-    val bookSpreadState = com.epub.reader.ui.pagecurl.rememberBookSpreadState()
     val bookSpreadPageCurlState = rememberPageCurlState()
     val isBookSpread = isTwoColumn && pageAnimation == "Realistic"
     val coroutineScope = rememberCoroutineScope()
@@ -256,7 +253,7 @@ internal fun PageModeContent(
     val chapterAlpha = remember { Animatable(1f) }
     LaunchedEffect(currentChapter, pages.size, pagerState.settledPage, pageCurlState.current, bookSpreadPageCurlState.current) {
         val slot = if(isBookSpread) bookSpreadPageCurlState.current else if(pageAnimation == "Realistic") pageCurlState.current else pagerState.settledPage
-        val page = (slot-leadingVirtual).coerceAtLeast(0) * if(isTwoColumn) 2 else 1
+        val page = (slot-leadingVirtual).coerceAtLeast(0) * columnCount
         onPageLabel(I18n.tf2("reader.page_info", "${(page+1).coerceAtMost(pages.size.coerceAtLeast(1))}", "${pages.size.coerceAtLeast(1)}"))
     }
     // 跟踪当前翻页动画 Job，跨章时取消残留协程防止快速翻页导致状态错乱
@@ -279,7 +276,7 @@ internal fun PageModeContent(
     val currentHasNextChapter by rememberUpdatedState(hasNextChapter)
     val currentLeadingVirtual by rememberUpdatedState(leadingVirtual)
     val currentTrailingVirtual by rememberUpdatedState(trailingVirtual)
-    val currentPairedPages by rememberUpdatedState(pairedPages)
+    val currentSpreadCount by rememberUpdatedState(spreadCount)
     val currentSettingsVisible by rememberUpdatedState(settingsVisible)
     val currentControlsVisible by rememberUpdatedState(controlsVisible)
     val currentTextSelection by rememberUpdatedState(textSelection)
@@ -325,7 +322,7 @@ internal fun PageModeContent(
 
                 val tapZone = size.width * TAP_ZONE_RATIO
                 val firstReadableSlot = currentLeadingVirtual
-                val lastReadableSlot = currentLeadingVirtual + currentPairedPages.lastIndex
+                val lastReadableSlot = currentLeadingVirtual + currentSpreadCount - 1
                 when {
                     position.x < tapZone -> {
                         val now = System.currentTimeMillis()
@@ -462,7 +459,7 @@ internal fun PageModeContent(
     androidx.compose.runtime.SideEffect {
         turnController?.turn = { forward -> coroutineScope.async {performPageTurn(forward)}.await() }
         turnController?.page = { if(pageAnimation=="Realistic") (if(isBookSpread)bookSpreadPageCurlState.current else pageCurlState.current) else pagerState.currentPage }
-        turnController?.snapshot = { "chapter=$currentChapter previous=$prevChapterKey pages=${pages.size} pairs=${pairedPages.size} leading=$leadingVirtual locked=$chapterJumpTriggered pendingLast=${startAtLastPageRef[0]} geometry=$layoutTag" }
+        turnController?.snapshot = { "chapter=$currentChapter previous=$prevChapterKey pages=${pages.size} pairs=${spreadCount} leading=$leadingVirtual locked=$chapterJumpTriggered pendingLast=${startAtLastPageRef[0]} geometry=$layoutTag" }
     }
 
 
@@ -481,11 +478,11 @@ internal fun PageModeContent(
         val targetSlot =
             if (isGoingBack) {
                 startAtLastPageRef[0] = false
-                leadingVirtual + pairedPages.lastIndex.coerceAtLeast(0)
+                leadingVirtual + (spreadCount - 1)
             } else {
                 slotForBlock(initialBlock)
             }
-        turnController?.recordReset("chapter=$currentChapter previous=$prevChapterKey back=$isGoingBack target=$targetSlot pairs=${pairedPages.size} initialBlock=$initialBlock geometry=$layoutTag")
+        turnController?.recordReset("chapter=$currentChapter previous=$prevChapterKey back=$isGoingBack target=$targetSlot pairs=${spreadCount} initialBlock=$initialBlock geometry=$layoutTag")
         when {
             isRealChapterChange && pageAnimation == "Slide" -> {
                 // Slide 模式已经通过 HorizontalPager 的虚拟相邻章节页完成了跨章滑动。
@@ -540,11 +537,11 @@ internal fun PageModeContent(
             .collectLatest { slot ->
                 if (
                     !chapterJumpTriggered && slot != lastReported &&
-                        slot in leadingVirtual until (leadingVirtual + pairedPages.size)
+                        slot in leadingVirtual until (leadingVirtual + spreadCount)
                 ) {
                     lastReported=slot
                     ReaderAccessibilityTurnTrace.record("position mode=$pageAnimation chapter=$currentChapter slot=$slot")
-                    val pageIndex=(slot-leadingVirtual).coerceAtLeast(0)*(if(isTwoColumn) 2 else 1)
+                    val pageIndex=(slot-leadingVirtual).coerceAtLeast(0)*columnCount
                     val first=pages.getOrNull(pageIndex)?.firstOrNull()
                     onPositionChange(first?.sourceBlockIndex ?: blockForSlot(slot),first?.sourceCharOffset ?: 0)
                 }
@@ -733,243 +730,87 @@ internal fun PageModeContent(
                     }
                 }
     ) {
-        if (isBookSpread) {
-            // ─── 双列书脊翻页模式（平板专用）───
-            PageCurl(
-                count = totalSlots,
-                state = bookSpreadPageCurlState,
-                config = bookSpreadCurlConfig,
-                modifier = Modifier.weight(1f).background(bgColor),
-            ) { spreadIndex ->
-                val actualSpreadIndex = spreadIndex - leadingVirtual
-                val isLeadingVirtual = leadingVirtual > 0 && actualSpreadIndex < 0
-                val isTrailingVirtual = trailingVirtual > 0 && actualSpreadIndex >= pairedPages.size
-
-                val slotColumns: List<List<PaginatedBlock>>
-                val slotTitle: String
-                val slotShowTitle: Boolean
-                val slotPageLabel: String
-
-                val isTransitioning = prevChapterKey != currentChapter
-                val isGoingBack = currentChapter < prevChapterKey
-
-                fun getPageLabelLocal(
-                    columns: List<List<PaginatedBlock>>,
-                    startIdx: Int,
-                    totalP: Int,
-                ): String {
-                    if (columns.isEmpty()) return ""
-                    if (columns.size == 1)
-                        return I18n.tf2("reader.page_info", "${startIdx + 1}", "$totalP")
-                    return I18n.tf2(
-                        "reader.page_info",
-                        "${startIdx + 1}-${startIdx + 2}",
-                        "$totalP",
-                    )
-                }
-
-                if (isTransitioning) {
-                    if (isGoingBack) {
-                        slotColumns = pairedPages.lastOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = pairedPages.size == 1 && showChapterTitle
-                        val startIdx =
-                            if (pages.isEmpty()) 0
-                            else if (pages.size % 2 == 0) pages.size - 2 else pages.size - 1
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    } else {
-                        slotColumns = pairedPages.firstOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = showChapterTitle
-                        val startIdx = 0
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    }
-                } else if (isLeadingVirtual) {
-                    val pCh = allChapters.getOrNull(currentChapter - 1)
-                    val pPg = paginationCache.peek(currentChapter - 1,layoutTag) ?: emptyList()
-                    val pPaired = if (isTwoColumn) pPg.chunked(2) else pPg.map { listOf(it) }
-                    slotColumns = pPaired.lastOrNull() ?: emptyList()
-                    slotTitle = pCh?.title ?: ""
-                    slotShowTitle =
-                        pCh != null && pPaired.size == 1 && shouldRenderChapterTitle(pCh)
-                    val startIdx =
-                        if (pPg.isEmpty()) 0
-                        else if (isTwoColumn) {
-                            if (pPg.size % 2 == 0) pPg.size - 2 else pPg.size - 1
-                        } else pPg.size - 1
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pPg.size)
-                } else if (isTrailingVirtual) {
-                    val nCh = allChapters.getOrNull(currentChapter + 1)
-                    val nPg = paginationCache.peek(currentChapter + 1,layoutTag) ?: emptyList()
-                    val nPaired = if (isTwoColumn) nPg.chunked(2) else nPg.map { listOf(it) }
-                    slotColumns = nPaired.firstOrNull() ?: emptyList()
-                    slotTitle = nCh?.title ?: ""
-                    slotShowTitle = nCh != null && shouldRenderChapterTitle(nCh)
-                    val startIdx = 0
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, nPg.size)
-                } else {
-                    slotColumns = pairedPages.getOrNull(actualSpreadIndex) ?: emptyList()
-                    slotTitle = chapter.title
-                    slotShowTitle = showChapterTitle && actualSpreadIndex == 0
-                    val startIdx = if (isTwoColumn) actualSpreadIndex * 2 else actualSpreadIndex
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                }
-
-                PageRenderLayer(
-                    chapterIndex = renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual),
-                    slotShowTitle = slotShowTitle,
-                    slotTitle = slotTitle,
-                    slotColumns = slotColumns,
-                    contentWidthPx = contentWidthPx,
-                    fontSize = fontSize,
-                    spToPx = spToPx,
-                    fontFamily = fontFamily,
-                    textColor = textColor,
-                    linkColor = linkColor,
-                    bgColor = bgColor,
-                    hPaddingDp = hPaddingDp,
-                    topPaddingDp = topPaddingDp,
-                    bottomPaddingDp = bottomPaddingDp,
-                    slotPageLabel = slotPageLabel,
-                    immersiveStatusText = immersiveStatusText,
-                    immersiveBatteryPercent = immersiveBatteryPercent,
-                    onLinkClick = onLinkClick,
-                    onTextTapped = onTextTapped,
-                    isTwoColumn = isTwoColumn,
-                    lineSpacing = lineSpacing,
-                    paraSpacing = paraSpacing,
-                    textIndentChars = textIndent,
-                    titleFontScale = titleFontScale,
-                    chapter = allChapters.getOrNull(renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)),
-                    textSelection = textSelection,
-                    onSelectionChange = onSelectionChange,
-                    blockLayoutRegistry =
-                        if (spreadIndex == bookSpreadPageCurlState.current) blockLayoutRegistry
-                        else null,
-                    highlights = highlightsByChapter[renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)].orEmpty(),
-                    cscBlockCorrections = cscBlockCorrections,
-                    cscMode = cscMode,
-                    ttsCurrentBlock = ttsCurrentBlock,
-                    onCscCorrectionClick = onCscCorrectionClick,
-                 latinFamily=latinFamily,)
+        // Animation owns gestures and transforms. Resolve content and book coordinates
+        // once for all renderers, including the neighbouring chapter during a curl.
+        val renderSlot: @Composable (Int, Boolean) -> Unit = { slot, selected ->
+            val actual = slot - leadingVirtual
+            val transitioning = prevChapterKey != currentChapter
+            val leading = leadingVirtual > 0 && actual < 0
+            val trailing = trailingVirtual > 0 && actual >= spreadCount
+            val chapterIndex = renderedHighlightChapter(currentChapter, transitioning, leading, trailing)
+            val source = if (chapterIndex == currentChapter) chapter else allChapters.getOrNull(chapterIndex)
+            val leaves = if (chapterIndex == currentChapter) pages else paginationCache.peek(chapterIndex, layoutTag).orEmpty()
+            val range = visiblePageRange(
+                count = leaves.size,
+                columns = columnCount,
+                slot = actual,
+                transition = when {
+                    transitioning -> currentChapter.compareTo(prevChapterKey)
+                    leading -> -1
+                    trailing -> 1
+                    else -> 0
+                },
+            )
+            val first = range.first
+            val columns = if (range.isEmpty()) emptyList() else leaves.subList(first, range.last + 1)
+            val label = if (columns.isEmpty()) "" else {
+                val numbers = if (columns.size == 1) "${first + 1}" else "${first + 1}-${range.last + 1}"
+                I18n.tf2("reader.page_info", numbers, leaves.size.toString())
             }
-        } else if (pageAnimation == "Realistic") {
+            PageRenderLayer(
+                chapterIndex = chapterIndex,
+                slotShowTitle = first == 0 && when {
+                    chapterIndex == currentChapter -> showChapterTitle
+                    source != null -> shouldRenderChapterTitle(source)
+                    else -> false
+                },
+                slotTitle = source?.title.orEmpty(),
+                slotColumns = columns,
+                contentWidthPx = contentWidthPx,
+                fontSize = fontSize,
+                spToPx = spToPx,
+                fontFamily = fontFamily,
+                textColor = textColor,
+                linkColor = linkColor,
+                bgColor = bgColor,
+                hPaddingDp = hPaddingDp,
+                topPaddingDp = topPaddingDp,
+                bottomPaddingDp = bottomPaddingDp,
+                slotPageLabel = label,
+                immersiveStatusText = immersiveStatusText,
+                immersiveBatteryPercent = immersiveBatteryPercent,
+                onLinkClick = onLinkClick,
+                onTextTapped = onTextTapped,
+                isTwoColumn = isTwoColumn,
+                lineSpacing = lineSpacing,
+                paraSpacing = paraSpacing,
+                textIndentChars = textIndent,
+                titleFontScale = titleFontScale,
+                chapter = source,
+                textSelection = textSelection,
+                onSelectionChange = onSelectionChange,
+                blockLayoutRegistry = if (selected) blockLayoutRegistry else null,
+                highlights = highlightsByChapter[chapterIndex].orEmpty(),
+                cscBlockCorrections = if (chapterIndex == currentChapter) cscBlockCorrections else emptyMap(),
+                cscMode = cscMode,
+                ttsCurrentBlock = if (chapterIndex == currentChapter) ttsCurrentBlock else -1,
+                onCscCorrectionClick = onCscCorrectionClick,
+                latinFamily = latinFamily,
+            )
+        }
+
+        if (pageAnimation == "Realistic") {
+            val curl = if (isBookSpread) bookSpreadPageCurlState else pageCurlState
             PageCurl(
                 count = totalSlots,
-                state = pageCurlState,
-                config = pageCurlConfig,
+                state = curl,
+                config = if (isBookSpread) bookSpreadCurlConfig else pageCurlConfig,
                 modifier = Modifier.weight(1f).background(bgColor),
-            ) { pageIndex ->
-                val actualPageIndex = pageIndex - leadingVirtual
-                val isLeadingVirtual = leadingVirtual > 0 && actualPageIndex < 0
-                val isTrailingVirtual = trailingVirtual > 0 && actualPageIndex >= pairedPages.size
-
-                // 虚拟槽显示相邻章节内容，消除跨章空白页
-                val slotColumns: List<List<PaginatedBlock>>
-                val slotTitle: String
-                val slotShowTitle: Boolean
-                val slotPageLabel: String
-
-                val isTransitioning = prevChapterKey != currentChapter
-                val isGoingBack = currentChapter < prevChapterKey
-
-                fun getPageLabelLocal(
-                    columns: List<List<PaginatedBlock>>,
-                    startIdx: Int,
-                    totalP: Int,
-                ): String {
-                    if (columns.isEmpty()) return ""
-                    if (columns.size == 1)
-                        return I18n.tf2("reader.page_info", "${startIdx + 1}", "$totalP")
-                    return I18n.tf2(
-                        "reader.page_info",
-                        "${startIdx + 1}-${startIdx + 2}",
-                        "$totalP",
-                    )
-                }
-
-                if (isTransitioning) {
-                    if (isGoingBack) {
-                        slotColumns = pairedPages.lastOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = pairedPages.size == 1 && showChapterTitle
-                        val startIdx =
-                            if (pages.isEmpty()) 0
-                            else if (pages.size % 2 == 0) pages.size - 2 else pages.size - 1
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    } else {
-                        slotColumns = pairedPages.firstOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = showChapterTitle
-                        val startIdx = 0
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    }
-                } else if (isLeadingVirtual) {
-                    val pCh = allChapters.getOrNull(currentChapter - 1)
-                    val pPg = paginationCache.peek(currentChapter - 1,layoutTag) ?: emptyList()
-                    val pPaired = if (isTwoColumn) pPg.chunked(2) else pPg.map { listOf(it) }
-                    slotColumns = pPaired.lastOrNull() ?: emptyList()
-                    slotTitle = pCh?.title ?: ""
-                    slotShowTitle =
-                        pCh != null && pPaired.size == 1 && shouldRenderChapterTitle(pCh)
-                    val startIdx =
-                        if (pPg.isEmpty()) 0
-                        else if (isTwoColumn) {
-                            if (pPg.size % 2 == 0) pPg.size - 2 else pPg.size - 1
-                        } else pPg.size - 1
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pPg.size)
-                } else if (isTrailingVirtual) {
-                    val nCh = allChapters.getOrNull(currentChapter + 1)
-                    val nPg = paginationCache.peek(currentChapter + 1,layoutTag) ?: emptyList()
-                    val nPaired = if (isTwoColumn) nPg.chunked(2) else nPg.map { listOf(it) }
-                    slotColumns = nPaired.firstOrNull() ?: emptyList()
-                    slotTitle = nCh?.title ?: ""
-                    slotShowTitle = nCh != null && shouldRenderChapterTitle(nCh)
-                    val startIdx = 0
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, nPg.size)
-                } else {
-                    slotColumns = pairedPages.getOrNull(actualPageIndex) ?: emptyList()
-                    slotTitle = chapter.title
-                    slotShowTitle = showChapterTitle && actualPageIndex == 0
-                    val startIdx = if (isTwoColumn) actualPageIndex * 2 else actualPageIndex
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                }
-
-                PageRenderLayer(
-                    chapterIndex = renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual),
-                    slotShowTitle = slotShowTitle,
-                    slotTitle = slotTitle,
-                    slotColumns = slotColumns,
-                    contentWidthPx = contentWidthPx,
-                    fontSize = fontSize,
-                    spToPx = spToPx,
-                    fontFamily = fontFamily,
-                    textColor = textColor,
-                    linkColor = linkColor,
-                    bgColor = bgColor,
-                    hPaddingDp = hPaddingDp,
-                    topPaddingDp = topPaddingDp,
-                    bottomPaddingDp = bottomPaddingDp,
-                    slotPageLabel = slotPageLabel,
-                    immersiveStatusText = immersiveStatusText,
-                    immersiveBatteryPercent = immersiveBatteryPercent,
-                    onLinkClick = onLinkClick,
-                    onTextTapped = onTextTapped,
-                    lineSpacing = lineSpacing,
-                    paraSpacing = paraSpacing,
-                    textIndentChars = textIndent,
-                    titleFontScale = titleFontScale,
-                    chapter = allChapters.getOrNull(renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)),
-                    textSelection = textSelection,
-                    onSelectionChange = onSelectionChange,
-                    blockLayoutRegistry =
-                        if (pageIndex == pageCurlState.current) blockLayoutRegistry else null,
-                    highlights = highlightsByChapter[renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)].orEmpty(),
-                    cscBlockCorrections = cscBlockCorrections,
-                    cscMode = cscMode,
-                    ttsCurrentBlock = ttsCurrentBlock,
-                    onCscCorrectionClick = onCscCorrectionClick,
-                 latinFamily=latinFamily,)
+            ) { slot ->
+                // Curl keeps both neighbors stacked for drawing. Only the current
+                // sheet should expose text and actions to accessibility services.
+                if (slot == curl.current) renderSlot(slot, true)
+                else Box(Modifier.clearAndSetSemantics { invisibleToUser() }) { renderSlot(slot, false) }
             }
         } else {
             HorizontalPager(
@@ -981,81 +822,6 @@ internal fun PageModeContent(
                     scrollBy { x, _ -> x != 0f && accessibilityPageTurn(x > 0f, "pagerScrollBy($x)") }
                 },
             ) { pageIndex ->
-                val actualPageIndex = pageIndex - leadingVirtual
-                val isLeadingVirtual = leadingVirtual > 0 && actualPageIndex < 0
-                val isTrailingVirtual = trailingVirtual > 0 && actualPageIndex >= pairedPages.size
-
-                // 虚拟槽显示相邻章节内容
-                val slotColumns: List<List<PaginatedBlock>>
-                val slotTitle: String
-                val slotShowTitle: Boolean
-                val slotPageLabel: String
-
-                val isTransitioning = prevChapterKey != currentChapter
-                val isGoingBack = currentChapter < prevChapterKey
-
-                fun getPageLabelLocal(
-                    columns: List<List<PaginatedBlock>>,
-                    startIdx: Int,
-                    totalP: Int,
-                ): String {
-                    if (columns.isEmpty()) return ""
-                    if (columns.size == 1)
-                        return I18n.tf2("reader.page_info", "${startIdx + 1}", "$totalP")
-                    return I18n.tf2(
-                        "reader.page_info",
-                        "${startIdx + 1}-${startIdx + 2}",
-                        "$totalP",
-                    )
-                }
-
-                if (isTransitioning) {
-                    if (isGoingBack) {
-                        slotColumns = pairedPages.lastOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = pairedPages.size == 1 && showChapterTitle
-                        val startIdx =
-                            if (pages.isEmpty()) 0
-                            else if (pages.size % 2 == 0) pages.size - 2 else pages.size - 1
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    } else {
-                        slotColumns = pairedPages.firstOrNull() ?: emptyList()
-                        slotTitle = chapter.title
-                        slotShowTitle = showChapterTitle
-                        val startIdx = 0
-                        slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                    }
-                } else if (isLeadingVirtual) {
-                    val pCh = allChapters.getOrNull(currentChapter - 1)
-                    val pPg = paginationCache.peek(currentChapter - 1,layoutTag) ?: emptyList()
-                    val pPaired = if (isTwoColumn) pPg.chunked(2) else pPg.map { listOf(it) }
-                    slotColumns = pPaired.lastOrNull() ?: emptyList()
-                    slotTitle = pCh?.title ?: ""
-                    slotShowTitle =
-                        pCh != null && pPaired.size == 1 && shouldRenderChapterTitle(pCh)
-                    val startIdx =
-                        if (pPg.isEmpty()) 0
-                        else if (isTwoColumn) {
-                            if (pPg.size % 2 == 0) pPg.size - 2 else pPg.size - 1
-                        } else pPg.size - 1
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pPg.size)
-                } else if (isTrailingVirtual) {
-                    val nCh = allChapters.getOrNull(currentChapter + 1)
-                    val nPg = paginationCache.peek(currentChapter + 1,layoutTag) ?: emptyList()
-                    val nPaired = if (isTwoColumn) nPg.chunked(2) else nPg.map { listOf(it) }
-                    slotColumns = nPaired.firstOrNull() ?: emptyList()
-                    slotTitle = nCh?.title ?: ""
-                    slotShowTitle = nCh != null && shouldRenderChapterTitle(nCh)
-                    val startIdx = 0
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, nPg.size)
-                } else {
-                    slotColumns = pairedPages.getOrNull(actualPageIndex) ?: emptyList()
-                    slotTitle = chapter.title
-                    slotShowTitle = showChapterTitle && actualPageIndex == 0
-                    val startIdx = if (isTwoColumn) actualPageIndex * 2 else actualPageIndex
-                    slotPageLabel = getPageLabelLocal(slotColumns, startIdx, pages.size)
-                }
-
                 // signedOffset: 正 = 在当前页左侧（旧页）；负 = 在当前页右侧（新页）
                 val signedOffset =
                     (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
@@ -1128,41 +894,7 @@ internal fun PageModeContent(
                                 } else Modifier
                             )
                 ) {
-                    PageRenderLayer(
-                        chapterIndex = renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual),
-                        slotShowTitle = slotShowTitle,
-                        slotTitle = slotTitle,
-                        slotColumns = slotColumns,
-                        contentWidthPx = contentWidthPx,
-                        fontSize = fontSize,
-                        spToPx = spToPx,
-                        fontFamily = fontFamily,
-                        textColor = textColor,
-                        linkColor = linkColor,
-                        bgColor = bgColor,
-                        hPaddingDp = hPaddingDp,
-                        topPaddingDp = topPaddingDp,
-                        bottomPaddingDp = bottomPaddingDp,
-                        slotPageLabel = slotPageLabel,
-                        immersiveStatusText = immersiveStatusText,
-                        immersiveBatteryPercent = immersiveBatteryPercent,
-                        onLinkClick = onLinkClick,
-                        onTextTapped = onTextTapped,
-                        lineSpacing = lineSpacing,
-                        paraSpacing = paraSpacing,
-                        textIndentChars = textIndent,
-                        titleFontScale = titleFontScale,
-                        chapter = allChapters.getOrNull(renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)),
-                        textSelection = textSelection,
-                        onSelectionChange = onSelectionChange,
-                        blockLayoutRegistry =
-                            if (pageIndex == pagerState.currentPage) blockLayoutRegistry else null,
-                        highlights = highlightsByChapter[renderedHighlightChapter(currentChapter, isTransitioning, isLeadingVirtual, isTrailingVirtual)].orEmpty(),
-                        cscBlockCorrections = cscBlockCorrections,
-                        cscMode = cscMode,
-                        ttsCurrentBlock = ttsCurrentBlock,
-                        onCscCorrectionClick = onCscCorrectionClick,
-                     latinFamily=latinFamily,)
+                    renderSlot(pageIndex, pageIndex == pagerState.currentPage)
                 }
             }
         }
@@ -1190,7 +922,7 @@ private fun PageRenderLayer(
     immersiveBatteryPercent: Int? = null,
     onLinkClick: (String) -> Unit,
     onTextTapped: () -> Unit,
-    isTwoColumn: Boolean = false,
+    isTwoColumn: Boolean,
     lineSpacing: Float = 1.5f,
     paraSpacing: Float = 0.5f,
     textIndentChars: Int = 2,
@@ -1204,7 +936,8 @@ private fun PageRenderLayer(
     cscMode: String = "none",
     ttsCurrentBlock: Int = -1,
     onCscCorrectionClick: (CscBlockCorrection, Offset) -> Unit = { _, _ -> },
- latinFamily: FontFamily? = null,) {
+    latinFamily: FontFamily? = null,
+) {
     androidx.compose.foundation.layout.Box(
         modifier = Modifier.fillMaxSize().background(bgColor).graphicsLayer { clip = true }
     ) {

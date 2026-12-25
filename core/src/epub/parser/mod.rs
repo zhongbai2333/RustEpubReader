@@ -33,15 +33,18 @@ fn resource_key_to_string(key: &ResourceKey<'_>) -> Option<String> {
     }
 }
 
+fn resource_path(path: &str) -> String {
+    path.split(['#', '?'])
+        .next()
+        .unwrap_or(path)
+        .replace('\\', "/")
+}
+
 fn normalize_resource_path(path: &str) -> String {
-    let clean = path
-        .split('#')
-        .next()
-        .unwrap_or(path)
-        .split('?')
-        .next()
-        .unwrap_or(path)
-        .replace('\\', "/");
+    collapse_path_segments(&resource_path(path))
+}
+
+fn collapse_path_segments(clean: &str) -> String {
     let absolute = clean.starts_with('/');
     let mut parts = Vec::new();
     for part in clean.split('/') {
@@ -61,27 +64,66 @@ fn normalize_resource_path(path: &str) -> String {
     }
 }
 
-struct PreparedPath {
-    normalized: String,
-    name: String,
+/// Prefer an exact spine path. A basename fallback is safe only when it
+/// identifies one resource. Repeated fragment links use the first title.
+#[derive(Default)]
+struct TocIndex {
+    exact: HashMap<String, usize>,
+    by_name: HashMap<String, Option<usize>>,
 }
-impl PreparedPath {
-    fn new(path: &str) -> Self {
-        let normalized = normalize_resource_path(path)
-            .trim_start_matches('/')
-            .to_owned();
-        let name = Path::new(&normalized)
-            .file_name()
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Self { normalized, name }
+impl TocIndex {
+    fn new(items: &[(String, String)]) -> Self {
+        let mut index = Self::default();
+        for (i, (_, path)) in items.iter().enumerate() {
+            let path = path.trim_start_matches('/');
+            if path.is_empty() || index.exact.contains_key(path) {
+                continue;
+            }
+            index.exact.insert(path.to_owned(), i);
+            let name = path.rsplit('/').next().unwrap_or(path);
+            index
+                .by_name
+                .entry(name.to_owned())
+                .and_modify(|item| *item = None)
+                .or_insert(Some(i));
+        }
+        index
     }
-    fn matches(&self, other: &Self) -> bool {
-        self.normalized == other.normalized
-            || self.normalized.ends_with(&other.normalized)
-            || other.normalized.ends_with(&self.normalized)
-            || (!self.name.is_empty() && self.name == other.name)
+    fn find(&self, path: &str) -> Option<usize> {
+        let normalized = normalize_resource_path(path);
+        let path = normalized.trim_start_matches('/');
+        self.exact.get(path).copied().or_else(|| {
+            self.by_name
+                .get(path.rsplit('/').next()?)
+                .copied()
+                .flatten()
+        })
     }
+}
+
+/// Link the nth review of a title to its nth chapter, even if the review
+/// appears earlier in the spine. Avoid rescanning the book for each review.
+fn review_catalogue(chapters: &[Chapter]) -> (HashMap<usize, usize>, HashSet<usize>) {
+    let mut by_title = HashMap::<&str, std::collections::VecDeque<usize>>::new();
+    let mut indices = HashSet::new();
+    for (index, chapter) in chapters.iter().enumerate() {
+        if let Some(base) = chapter.title.strip_suffix(" - 段评") {
+            by_title.entry(base).or_default().push_back(index);
+            indices.insert(index);
+        }
+    }
+    let mut links = HashMap::new();
+    if !by_title.is_empty() {
+        for (index, chapter) in chapters.iter().enumerate() {
+            if let Some(review) = by_title
+                .get_mut(chapter.title.as_str())
+                .and_then(|queue| queue.pop_front())
+            {
+                links.insert(index, review);
+            }
+        }
+    }
+    (links, indices)
 }
 
 fn collect_toc_items(epub: &RbookEpub) -> Vec<(String, String)> {
@@ -176,10 +218,7 @@ impl EpubBook {
         let mut image_resources: HashMap<String, Vec<u8>> = HashMap::new();
 
         let toc_items = collect_toc_items(&epub);
-        let toc_paths: Vec<_> = toc_items
-            .iter()
-            .map(|(_, path)| PreparedPath::new(path))
-            .collect();
+        let toc_index = TocIndex::new(&toc_items);
         let native_resources =
             std::sync::Arc::new(super::native::NativeResources::new(epub.clone()));
 
@@ -220,8 +259,7 @@ impl EpubBook {
             );
             let blocks: Vec<_> = canonical.into_iter().map(|(_, _, block)| block).collect();
 
-            let prepared_path = PreparedPath::new(&path_str);
-            let toc_match = toc_paths.iter().position(|p| prepared_path.matches(p));
+            let toc_match = toc_index.find(&path_str);
             let chapter_title = toc_match
                 .map(|index| toc_items[index].0.clone())
                 .unwrap_or_else(|| format!("第 {} 章", chapters.len() + 1));
@@ -322,30 +360,7 @@ impl EpubBook {
             }
         }
 
-        // Identify review chapters (段评) and build mapping
-        let mut chapter_reviews = HashMap::new();
-        let mut review_chapter_indices = HashSet::new();
-        const REVIEW_SUFFIX: &str = " - 段评";
-        for (idx, ch) in chapters.iter().enumerate() {
-            if ch.title.ends_with(REVIEW_SUFFIX) {
-                review_chapter_indices.insert(idx);
-                let base_title = &ch.title[..ch.title.len() - REVIEW_SUFFIX.len()];
-                // Match to the Nth main chapter with the same title
-                let review_count = chapters[..idx]
-                    .iter()
-                    .filter(|c| c.title == ch.title)
-                    .count();
-                if let Some(main_idx) = chapters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.title == base_title)
-                    .nth(review_count)
-                    .map(|(i, _)| i)
-                {
-                    chapter_reviews.insert(main_idx, idx);
-                }
-            }
-        }
+        let (chapter_reviews, review_chapter_indices) = review_catalogue(&chapters);
 
         Ok(EpubBook {
             chapter_store: None,
@@ -386,13 +401,7 @@ impl EpubBook {
                 ));
             }
             blocks.push((i, 0, block.clone()));
-            let end = match block {
-                super::ContentBlock::Paragraph { spans, .. }
-                | super::ContentBlock::Heading { spans, .. } => {
-                    spans.iter().map(|s| s.text.chars().count()).sum()
-                }
-                _ => 0,
-            };
+            let end = block.scalar_len();
             for image in media.iter().filter(|image| image.block == i && image.after) {
                 blocks.push((
                     i,
@@ -611,58 +620,37 @@ fn decode_fragment(value: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod prepared_paths_tests {
+mod tests {
     use super::*;
     #[test]
-    fn prepared_toc_matching_keeps_first_match_and_legacy_path_semantics() {
-        fn original(a: &str, b: &str) -> bool {
-            let a = normalize_resource_path(a);
-            let b = normalize_resource_path(b);
-            let a = a.trim_start_matches('/');
-            let b = b.trim_start_matches('/');
-            if a == b || a.ends_with(b) || b.ends_with(a) {
-                return true;
-            }
-            let a = Path::new(a)
-                .file_name()
-                .map(|v| v.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let b = Path::new(b)
-                .file_name()
-                .map(|v| v.to_string_lossy().to_string())
-                .unwrap_or_default();
-            !a.is_empty() && a == b
-        }
-        let paths = [
-            "/OEBPS/ch1.xhtml",
-            "Text/ch1.xhtml#p1",
-            "../ch1.xhtml?a=b",
-            "a/../b/ch2.xhtml",
-            "ch2.xhtml",
+    fn repeated_chapter_names_keep_their_own_reviews() {
+        let chapters = ["A - 段评", "A", "A", "A - 段评", "B - 段评"].map(|title| Chapter {
+            title: title.into(),
+            blocks: Vec::new(),
+            source_href: None,
+            native_document: Default::default(),
+        });
+        let (links, reviews) = review_catalogue(&chapters);
+        assert_eq!(links, HashMap::from([(1, 0), (2, 3)]));
+        assert_eq!(reviews, HashSet::from([0, 3, 4]));
+    }
+    #[test]
+    fn toc_prefers_exact_paths_and_never_labels_unrelated_chapters_by_suffix() {
+        let items = [
+            "a/ch.xhtml",
+            "b/ch.xhtml",
+            "b/ch.xhtml",
             "2.xhtml",
-            "b\\ch2.xhtml",
-            "",
-            "/",
-            "b/",
             "中文.xhtml",
-        ];
-        for a in paths {
-            for b in paths {
-                assert_eq!(
-                    PreparedPath::new(a).matches(&PreparedPath::new(b)),
-                    original(a, b),
-                    "{a} {b}"
-                );
-            }
-        }
-        for name in 0..3500 {
-            let path = format!("/OEBPS/chapter_{name:05}.xhtml");
-            let toc = [format!("chapter_{name:05}.xhtml"), path.clone()];
-            assert_eq!(
-                toc.iter()
-                    .position(|p| PreparedPath::new(&path).matches(&PreparedPath::new(p))),
-                Some(0)
-            );
-        }
+            "",
+        ]
+        .map(|path| (String::new(), path.to_owned()));
+        let index = TocIndex::new(&items);
+        assert_eq!(index.find("/a/../b/ch.xhtml#note"), Some(1));
+        assert_eq!(index.find("a\\ch.xhtml?q=1"), Some(0));
+        assert_eq!(index.find("other/中文.xhtml"), Some(4));
+        assert_eq!(index.find("other/ch.xhtml"), None);
+        assert_eq!(index.find("chapter12.xhtml"), None);
+        assert_eq!(index.find(""), None);
     }
 }

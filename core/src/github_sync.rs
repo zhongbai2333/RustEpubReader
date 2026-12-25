@@ -19,12 +19,16 @@ use std::{
 };
 mod annotations;
 pub use annotations::apply_cached_annotations;
+mod catalog;
 mod chunks;
 mod meter;
+pub use catalog::{paths_by_hash, prepare_catalog};
+pub mod mobile;
 mod staged;
 pub use meter::{sync_meter, SyncMeter};
 pub use staged::{
-    complete_transfer, record_transfer_failure, sync_phase, SyncPhase, TransferFailure,
+    complete_transfer, import_staged, record_transfer_failure, sync_phase, SyncPhase,
+    TransferFailure,
 };
 
 pub const REPOSITORY: &str = "EpubReaderInfo";

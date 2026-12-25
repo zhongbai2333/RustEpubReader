@@ -332,6 +332,6 @@ python3 scripts/check-shelf-performance.py ios \
   --output /absolute/new/shelf-comparison
 ```
 
-An incompatible environment fails rather than adopting this machine's numbers.
-The periodic core workflow exercises the shared mobile-runner regressions too;
-hosted core timing collection remains separate from these local iOS thresholds.
+An incompatible environment fails the comparison. Main CI tests the mobile
+collection scripts. The weekly workflow runs the shared-core probe and its
+tests. The iOS thresholds above apply to local device measurements.

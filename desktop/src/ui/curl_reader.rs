@@ -1,6 +1,6 @@
 use super::{
     page_curl::{self, CurlGeometry, Motion, PagePosition},
-    reader_block::render_content_layout,
+    reader_block::{render_content_layout, ChapterContent, ContentSlice, ContentStyle},
     reader_state::*,
 };
 use crate::app::ReaderApp;
@@ -84,35 +84,6 @@ struct CurlTurn {
 impl ReaderApp {
     pub(crate) fn request_curl_turn(&mut self, forward: bool, page: Option<usize>) {
         self.page_curl.request(forward, page);
-    }
-
-    pub(crate) fn turn_reader_page(&mut self, forward: bool) {
-        if self.reader_page_animation == "Realistic" && !self.scroll_mode {
-            self.request_curl_turn(forward, None);
-            return;
-        }
-        if self.is_dual_column && !self.scroll_mode {
-            if forward {
-                if self.current_page + 2 < self.total_pages {
-                    self.trigger_page_animation_to(self.current_page + 2, 1.);
-                } else if self.current_chapter + 1 < self.total_chapters() {
-                    self.capture_cross_chapter_snapshot();
-                    self.next_chapter();
-                    self.start_cross_chapter_animation(1.);
-                }
-            } else if self.current_page >= 2 {
-                self.trigger_page_animation_to(self.current_page - 2, -1.);
-            } else if self.current_chapter > 0 {
-                self.capture_cross_chapter_snapshot();
-                self.prev_chapter();
-                self.current_page = usize::MAX;
-                self.start_cross_chapter_animation(-1.);
-            }
-        } else if forward {
-            self.next_page();
-        } else {
-            self.prev_page();
-        }
     }
 
     fn curl_signature(&self, rect: Rect, dual: bool) -> u64 {
@@ -226,24 +197,8 @@ impl ReaderApp {
             return;
         }
         let (start, end) = ranges.get(page).copied().unwrap_or((0, 0));
-        let highlights = self
-            .book_config
-            .as_ref()
-            .map(|cfg| {
-                let mut map = std::collections::HashMap::<
-                    usize,
-                    Vec<(usize, usize, reader_core::library::HighlightColor)>,
-                >::new();
-                for h in cfg.highlights.iter().filter(|h| h.chapter == chapter) {
-                    map.entry(h.start_block).or_default().push((
-                        h.start_offset,
-                        h.end_offset,
-                        h.color.clone(),
-                    ));
-                }
-                map
-            })
-            .unwrap_or_default();
+        let highlights =
+            super::reader_block::chapter_highlights(self.book_config.as_ref(), chapter);
         let mut child = ui.new_child(
             UiBuilder::new()
                 .id_salt(("curl_page", chapter, page))
@@ -253,23 +208,27 @@ impl ReaderApp {
         child.set_clip_rect(physical.intersect(ui.clip_rect()));
         render_content_layout(
             &mut child,
-            h_margin,
-            text_width,
-            &ch.title,
-            &ch.blocks,
-            start.min(ch.blocks.len()),
-            end.min(ch.blocks.len()),
-            page == 0,
-            ranges.fragment(page),
-            self.font_size,
-            self.title_font_scale,
-            self.reader_bg_color,
-            chapter,
-            self.reader_font_color,
-            font,
-            &self.i18n,
+            ContentStyle {
+                h_margin,
+                text_width,
+                font_size: self.font_size,
+                title_font_scale: self.title_font_scale,
+                bg_color: self.reader_bg_color,
+                font_color: self.reader_font_color,
+                font_family_name: font,
+                i18n: &self.i18n,
+            },
+            &ChapterContent {
+                index: chapter,
+                chapter: ch,
+                highlights: &highlights,
+            },
+            ContentSlice {
+                blocks: start.min(ch.blocks.len())..end.min(ch.blocks.len()),
+                show_title: page == 0,
+                fragment: ranges.fragment(page),
+            },
             link,
-            &highlights,
         );
     }
     #[allow(clippy::too_many_arguments)]
@@ -1532,6 +1491,43 @@ mod integration_tests {
             assert_eq!((app.current_chapter, app.current_page), (1, 0));
         }
     }
+    #[test]
+    fn flat_turns_cross_chapters_and_can_be_interrupted_in_both_layouts() {
+        for size in [egui::vec2(800., 800.), egui::vec2(1600., 800.)] {
+            for mode in ["Slide", "Cover", "None"] {
+                let (_dir, mut app, ctx) = setup();
+                app.reader_page_animation = mode.into();
+                frame(&mut app, &ctx, 0., size, vec![], true);
+                let step = if app.is_dual_column { 2 } else { 1 };
+                let last = (app.total_pages - 1) / step * step;
+                app.current_page = last;
+                app.current_block = app.page_block_ranges[last].0;
+                app.turn_reader_page(true);
+                frame(&mut app, &ctx, 1., size, vec![], true);
+                assert_eq!((app.current_chapter, app.current_page), (1, 0));
+                assert_eq!(app.page_transition.is_some(), mode != "None");
+                app.turn_reader_page(false);
+                assert_eq!(app.current_page, 0);
+                assert!(app.page_block_ranges.is_empty());
+                // Repeated input must wait until the previous chapter's last spread is known.
+                app.turn_reader_page(true);
+                frame(&mut app, &ctx, 1.1, size, vec![], true);
+                assert_eq!((app.current_chapter, app.current_page), (0, last));
+                app.turn_reader_page(false);
+                frame(&mut app, &ctx, 1.2, size, vec![], true);
+                assert_eq!((app.current_chapter, app.current_page), (0, last - step));
+                app.reader_page_animation = "None".into();
+                frame(&mut app, &ctx, 1.3, size, vec![], true);
+                assert!(app.page_transition.is_none());
+                app.current_chapter = 2;
+                app.current_page = app.total_pages - 1;
+                app.reader_page_animation = mode.into();
+                app.turn_reader_page(true);
+                assert!(app.page_transition.is_none());
+            }
+        }
+    }
+
     #[test]
     fn both_layouts_cross_chapters_in_both_directions_after_settling() {
         for size in [egui::vec2(800., 800.), egui::vec2(1600., 800.)] {

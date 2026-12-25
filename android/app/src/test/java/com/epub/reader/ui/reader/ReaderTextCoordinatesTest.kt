@@ -1,5 +1,7 @@
 package com.zhongbai233.epub.reader.ui.reader
 
+import com.zhongbai233.epub.reader.model.utf16TextOffset
+import com.zhongbai233.epub.reader.model.unicodeScalarOffset
 import com.zhongbai233.epub.reader.model.HighlightDto
 import kotlinx.serialization.json.*
 import org.junit.Assert.*

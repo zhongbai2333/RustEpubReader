@@ -18,52 +18,57 @@ import org.json.JSONObject
 
 /** Verifies the actual JNI bridge and Android bitmap decoder on a device. */
 class IllustrationInstrumentation : Instrumentation() {
-    private var parity = false
-    private var selection = false
-    private var selectionReduced = false
-    private var bookOpening = false
-    private var accessibility = false
-    private var navigation = false
-    private var columns = false
-    private var largePublication = false
-    private var fontLibrary = false
-    private var punctuation = false
-    private var firstReader = false
-    private var linkage = false
-    private var appearance = false
-    private var appearanceAmbient = false
-    private var i18n = false
-    private var bounds = false
-    private var corpus = false
-    private var typography = false
-    private var native = false
-    private var curl = false
-    private var bookShare = false
-    override fun onCreate(arguments: Bundle?) { parity=arguments?.getString("check")=="parity"; selectionReduced=arguments?.getString("check")=="selection-reduced"; selection=arguments?.getString("check") in listOf("selection","selection-reduced"); bookOpening=arguments?.getString("check")=="book-opening"; accessibility=arguments?.getString("check")=="accessibility"; columns=arguments?.getString("check")=="single-column"; navigation=arguments?.getString("check")=="navigation"; largePublication=arguments?.getString("check")=="large-publication"; fontLibrary=arguments?.getString("check")=="font-library"; punctuation=arguments?.getString("check")=="punctuation"; firstReader=arguments?.getString("check")=="first-reader"; linkage=arguments?.getString("check")=="appearance-linkage"; appearance=arguments?.getString("check") in listOf("appearance","appearance-ambient"); appearanceAmbient=arguments?.getString("check")=="appearance-ambient"; bookShare=arguments?.getString("check")=="book-share"; i18n=arguments?.getString("check")=="i18n"; bounds=arguments?.getString("check")=="bounds"; corpus=arguments?.getString("check")=="corpus"; typography = arguments?.getString("check") == "typography"; native = arguments?.getString("check") == "native"; curl = arguments?.getString("check") == "curl"; super.onCreate(arguments); start() }
+    private var requested: String? = null
+
+    override fun onCreate(arguments: Bundle?) {
+        requested = arguments?.getString("check")
+        super.onCreate(arguments)
+        start()
+    }
+
     override fun onStart() {
-        if(parity){PlatformParityRuntimeChecks.run(this);return}
-        if(selection) {ReaderSelectionRuntimeChecks.run(this,selectionReduced);return}
-        if(bookOpening) {BookOpeningRuntimeChecks.run(this);return}
-        if(accessibility) {ReaderAccessibilityRuntimeChecks.run(this);return}
-        if(columns) { SingleColumnRuntimeChecks.run(this); return }
-        if(navigation) { ReaderNavigationRuntimeChecks.run(this); return }
-        if(largePublication) { LargePublicationRuntimeChecks.run(this); return }
-        if(fontLibrary) { FontLibraryRuntimeChecks.run(this); return }
-        // Existing isolated UI checks exercise the already-onboarded reader.
-        if(!firstReader && targetContext.packageName.startsWith("local.reader.")) {
-            targetContext.getSharedPreferences("reader_settings",0).edit().putBoolean("reader.introduction.v1",true).commit()
+        when (val check = requested) {
+            "floating-preview", "floating-close" -> FloatingPreviewCheck.run(this, check == "floating-preview")
+            "floating" -> FloatingRuntimeChecks.run(this)
+            "parity" -> PlatformParityRuntimeChecks.run(this)
+            "selection", "selection-reduced" -> ReaderSelectionRuntimeChecks.run(this, check == "selection-reduced")
+            "book-opening" -> BookOpeningRuntimeChecks.run(this)
+            "accessibility" -> ReaderAccessibilityRuntimeChecks.run(this)
+            "single-column" -> SingleColumnRuntimeChecks.run(this)
+            "navigation" -> ReaderNavigationRuntimeChecks.run(this)
+            "large-publication" -> LargePublicationRuntimeChecks.run(this)
+            "font-library" -> FontLibraryRuntimeChecks.run(this)
+            "first-reader" -> ReaderIntroductionRuntimeChecks.run(this)
+            else -> runOnboardedCheck(check)
         }
-        if(punctuation) { PunctuationRuntimeChecks.run(this); return }
-        if(firstReader) {ReaderIntroductionRuntimeChecks.run(this);return}
-        if(linkage) {AppearanceLinkageRuntimeChecks.run(this);return}
-        if(appearance) { ReadingAppearanceRuntimeChecks.run(this,appearanceAmbient); return }
-        if (bookShare) { BookShareRuntimeChecks.run(this); return }
-        if(i18n) {com.zhongbai233.epub.reader.i18n.I18nRuntimeChecks.run(this);return}
-        if (bounds) {verifyPageBounds();return}
-        if (corpus) {verifyCorpus();return}
-        if (typography) { verifyTypography();return }
-        if (native) { verifyNative(); return }
-        if (curl) { verifyCurl(); return }
+    }
+
+    private fun runOnboardedCheck(name: String?) {
+        val run: () -> Unit = when (name) {
+            "punctuation" -> { { PunctuationRuntimeChecks.run(this) } }
+            "appearance-linkage" -> { { AppearanceLinkageRuntimeChecks.run(this) } }
+            "appearance", "appearance-ambient" -> { { ReadingAppearanceRuntimeChecks.run(this, name == "appearance-ambient") } }
+            "book-share" -> { { BookShareRuntimeChecks.run(this) } }
+            "i18n" -> { { com.zhongbai233.epub.reader.i18n.I18nRuntimeChecks.run(this) } }
+            "bounds" -> ::verifyPageBounds
+            "corpus" -> ::verifyCorpus
+            "typography" -> ::verifyTypography
+            "native" -> ::verifyNative
+            "curl" -> ::verifyCurl
+            null, "illustration", "illustrations" -> ::verifyIllustrations
+            else -> {
+                finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "Unknown reader check: $name") })
+                return
+            }
+        }
+        if (targetContext.packageName.startsWith("local.reader.")) {
+            targetContext.getSharedPreferences("reader_settings", 0).edit()
+                .putBoolean("reader.introduction.v1", true).commit()
+        }
+        run()
+    }
+
+    private fun verifyIllustrations() {
         val report = JSONObject()
         try {
             val path = java.io.File(targetContext.cacheDir, "illustration-fixture.epub")

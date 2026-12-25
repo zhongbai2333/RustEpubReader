@@ -13,3 +13,10 @@ fun recordReaderJump(history: List<ReaderReturnPoint>, origin: ReaderReturnPoint
     if (origin.location == target || history.lastOrNull()?.location == origin.location) return history
     return (history + origin).takeLast(16)
 }
+
+internal fun adjacentChapter(start: Int, forward: Boolean, indices: IntRange, reviews: Set<Int>): Int? {
+    val step = if (forward) 1 else -1
+    var next = start + step
+    while (next in indices && next in reviews) next += step
+    return next.takeIf { it in indices }
+}

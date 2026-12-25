@@ -313,7 +313,9 @@ pub struct SyncJournal {
     pub applied: BTreeMap<String, u64>,
 }
 impl SyncJournal {
-    pub fn load(data_dir: &str, device_id: &str) -> Self {
+    // Reading edits need only the durable journal and the current book. A sync
+    // snapshot additionally reconciles history, lifecycle and activity below.
+    pub(crate) fn load_saved(data_dir: &str, device_id: &str) -> Self {
         use std::io::Read;
         let path = std::path::Path::new(data_dir).join("github-sync-local.json");
         let loaded = std::fs::File::open(path)
@@ -329,11 +331,15 @@ impl SyncJournal {
                 serde_json::from_slice::<Self>(&bytes).ok()
             })
             .filter(|j| j.own.device_id == device_id && j.own.validate().is_ok());
-        let mut journal = loaded.unwrap_or_else(|| Self {
+        loaded.unwrap_or_else(|| Self {
             own: DeviceSnapshot::new(device_id.into()),
             seen: Default::default(),
             applied: Default::default(),
-        });
+        })
+    }
+
+    pub fn load(data_dir: &str, device_id: &str) -> Self {
+        let mut journal = Self::load_saved(data_dir, device_id);
         if journal.own.progress.is_empty() {
             if let Ok(library) = crate::library::Library::read_snapshot(data_dir) {
                 for entry in &library.books {

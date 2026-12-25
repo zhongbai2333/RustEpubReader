@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-const EPUB: &[u8] = include_bytes!("../../../ios/Tests/fixtures/native-reading-modes.epub");
+const EPUB: &[u8] = include_bytes!("../../tests/fixtures/native-reading-modes.epub");
 #[test]
 fn classifications_remap_book_identity_and_merge_idempotently() {
     use crate::library::categories::command;

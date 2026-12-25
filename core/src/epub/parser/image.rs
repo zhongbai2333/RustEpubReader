@@ -130,33 +130,8 @@ fn prepare_epub_image(
 }
 
 fn normalize_resource_path(path: &str) -> String {
-    let clean = decode_url_path(
-        path.split('#')
-            .next()
-            .unwrap_or(path)
-            .split('?')
-            .next()
-            .unwrap_or(path)
-            .replace('\\', "/")
-            .as_str(),
-    );
-    let absolute = clean.starts_with('/');
-    let mut parts = Vec::new();
-    for part in clean.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    let joined = parts.join("/");
-    if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    // Split URI delimiters before decoding so %23 and %3F stay in filenames.
+    super::collapse_path_segments(&decode_url_path(&super::resource_path(path)))
 }
 
 /// Strip fragment/query from a src path, resolve it relative to chapter_dir,
@@ -336,6 +311,18 @@ fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod svg_tests {
     use super::*;
+    #[test]
+    fn resolving_images_preserves_encoded_delimiters_and_parent_paths() {
+        assert_eq!(
+            super::normalize_resource_path("/OPS/Text/../a%23b%3Fc.png?size=2#anchor"),
+            "/OPS/a#b?c.png"
+        );
+        assert_eq!(
+            super::normalize_resource_path(r"Text\..\image.png#anchor"),
+            "image.png"
+        );
+    }
+
     #[test]
     fn svg_cannot_load_host_files_but_can_load_epub_manifest_resources() {
         let directory = tempfile::tempdir().unwrap();

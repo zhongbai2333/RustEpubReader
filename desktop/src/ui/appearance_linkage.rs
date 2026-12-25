@@ -474,7 +474,7 @@ impl ReaderApp {
         self.reader_bg_image_path = paint.image.clone();
         self.reader_bg_image_alpha = paint.strength;
         self.reader_bg_texture = None;
-        self.page_curl.clear();
+        self.cancel_page_turn();
     }
     pub(crate) fn migrate_appearance(
         &mut self,

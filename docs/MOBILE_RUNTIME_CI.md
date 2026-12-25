@@ -1,9 +1,9 @@
 # Local mobile runtime checks
 
-Native UI tests run locally, not in GitHub Actions. CI and Release retain Rust
-core/bridge tests, Swift host logic checks, Android JVM tests/lint, compilation
-and package verification. They do not start mobile simulators/emulators or run
-XCTest/instrumentation UI cases. `test-mobile-runtime.py` and `test-ios-ci.py`
+Run native UI tests locally. The main CI workflow runs Rust tests, Android
+JVM tests and lint, Swift host checks and the platform builds. The release
+workflow reuses the platform builds and verifies packages. Neither workflow
+launches a mobile simulator or runs XCTest or instrumentation UI cases. `test-mobile-runtime.py` and `test-ios-ci.py`
 are host-side unit tests for the local tools; they do not launch a device.
 
 `scripts/check-mobile-runtime.py` uses synthetic EPUBs and isolated app IDs,

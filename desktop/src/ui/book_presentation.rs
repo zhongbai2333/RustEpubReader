@@ -129,16 +129,14 @@ impl ReaderApp {
         });
     }
     pub(crate) fn close_book_presentation(&mut self) {
-        if let Err(error) = self.flush_reading_position_for_backup() {
+        if let Err(error) = self.flush_reading_position() {
             self.error_msg = Some(error);
         }
-        self.clear_reader_navigation();
         if matches!(self.book_presentation.phase, Some(Phase::Closing { .. })) {
             return;
         }
-        self.pending_book_open = None;
-        if let Some(cancel) = self.pending_open_cancel.take() {
-            cancel.cancel();
+        if self.pending_book_open.take().is_none() {
+            self.clear_reader_navigation();
         }
         let (from, covering_reader) = match &self.book_presentation.phase {
             Some(Phase::Opening { started, .. }) => {
@@ -293,7 +291,6 @@ impl ReaderApp {
             }
             state.phase = None;
             state.shelf.clear();
-            self.opening_started = None;
             return;
         }
         ctx.move_to_top(egui::LayerId::new(

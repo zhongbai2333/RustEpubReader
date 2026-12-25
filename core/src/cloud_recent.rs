@@ -45,20 +45,25 @@ impl SyncJournal {
             else {
                 continue;
             };
-            if self
+            self.capture_opened(hash, at);
+        }
+    }
+
+    pub(crate) fn capture_opened(&mut self, hash: String, at: u64) {
+        if at > 0
+            && self
                 .own
                 .recent_reading
                 .get(&hash)
                 .is_none_or(|old| at > old.opened_ms)
-            {
-                self.own.recent_reading.insert(
-                    hash,
-                    ReadingEvent {
-                        opened_ms: at,
-                        device: self.own.device_id.clone(),
-                    },
-                );
-            }
+        {
+            self.own.recent_reading.insert(
+                hash,
+                ReadingEvent {
+                    opened_ms: at,
+                    device: self.own.device_id.clone(),
+                },
+            );
         }
     }
 

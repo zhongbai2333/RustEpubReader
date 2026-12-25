@@ -9,13 +9,30 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.InputDevice
 import android.view.accessibility.AccessibilityNodeInfo
+import com.zhongbai233.epub.reader.csc.CorrectionStatus
+import com.zhongbai233.epub.reader.csc.CscBlockCorrection
 import com.zhongbai233.epub.reader.i18n.I18n
 import androidx.lifecycle.ViewModelProvider
 import com.zhongbai233.epub.reader.MainActivity
 import com.zhongbai233.epub.reader.RustBridge
 import com.zhongbai233.epub.reader.model.*
+import com.zhongbai233.epub.reader.tts.SpeechEngine
+import com.zhongbai233.epub.reader.tts.TtsManager
 import com.zhongbai233.epub.reader.viewmodel.ReaderViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.EmptyCoroutineContext
 import org.json.JSONObject
 import org.json.JSONArray
 
@@ -47,6 +64,7 @@ internal object ReaderNavigationRuntimeChecks {
             repeat(200) { test.waitForIdleSync(); if(condition()) return; Thread.sleep(50) }; error(message)
         }
         fun nodes(): List<AccessibilityNodeInfo> {
+            if (android.os.Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
             val found = mutableListOf<AccessibilityNodeInfo>()
             fun visit(node: AccessibilityNodeInfo?) { if (node != null) { found += node; for (index in 0 until node.childCount) visit(node.getChild(index)) } }
             visit(test.uiAutomation.rootInActiveWindow); return found
@@ -82,8 +100,43 @@ internal object ReaderNavigationRuntimeChecks {
             check(notice.getInt("chapter") == 19 && notice.getInt("char_offset") == 37) {
                 "Committed JNI progress changed the local scalar locator"
             }
-            test.runOnMainSync { vm.goToPosition(21,3,3) }
-            await("Cross-chapter jump failed") { vm.currentChapter == 21 && vm.currentBlock == 3 && vm.currentCharOffset == 3 }
+            test.runOnMainSync {
+                val pending = vm.progress
+                check(pending.applyRemote(ReaderLocation(21, 3, 3)))
+                val moving = pending.anchor
+                check(pending.applyRemote(origin))
+                check(pending.anchor != moving && pending.location == origin && pending.history.isEmpty())
+            }
+            // Hold the same worker used by sync. Navigation must publish before
+            // the write can run, then persist the final position after release.
+            val occupied = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            Library.disk.dispatch(EmptyCoroutineContext) {
+                occupied.countDown()
+                resume.await(15, TimeUnit.SECONDS)
+            }
+            try {
+                check(occupied.await(5, TimeUnit.SECONDS))
+                test.runOnMainSync { vm.goToPosition(21,3,3) }
+                await("Cross-chapter jump blocked by disk IO") {
+                    vm.currentChapter == 21 && vm.currentBlock == 3 && vm.currentCharOffset == 3
+                }
+                test.runOnMainSync {
+                    repeat(500) { vm.progress.update(3, 4 + it % 30) }
+                    vm.progress.update(3, 3)
+                }
+                val shelf = JSONArray(RustBridge.loadLibrary(context.filesDir.path))
+                val saved = (0 until shelf.length()).map { shelf.getJSONObject(it) }.first { it.getString("uri") == managedPath }
+                check(saved.getInt("lastChapter") == 19) { "Progress write bypassed the serial worker" }
+            } finally {
+                resume.countDown()
+            }
+            runBlocking { withTimeout(10000) { withContext(Dispatchers.Main) { vm.progress.awaitSaved() } } }
+            val committedShelf = JSONArray(RustBridge.loadLibrary(context.filesDir.path))
+            check((0 until committedShelf.length()).map { committedShelf.getJSONObject(it) }.any {
+                it.getString("uri") == managedPath && it.getInt("lastChapter") == 21 && it.getInt("lastCharOffset") == 3
+            }) { "Queued page turn was not persisted" }
+            report.put("navigation_during_storage", true)
             Thread.sleep(500)
             check(vm.returnHistory.last().location == origin)
             test.uiAutomation.takeScreenshot()?.let { image -> File(context.cacheDir,"navigation-expanded.png").outputStream().use {image.compress(Bitmap.CompressFormat.PNG,100,it)}; image.recycle() }
@@ -144,7 +197,7 @@ internal object ReaderNavigationRuntimeChecks {
             record("reader restored")
             check(vm.currentBlock == 3 && vm.currentCharOffset == 3)
             check(vm.returnHistory.last().location.chapter == 20)
-            check(remoteVersionText == JSONObject(journal.readText()).getJSONObject("own").optJSONObject("progress_versions").toString()) { "Remote position created local edit" }
+            check(remoteVersionText == JSONObject(journal.readText()).getJSONObject("own").getJSONObject("progress_versions").toString()) { "Remote position created local edit" }
             val paperTitle = vm.currentBook!!.chapters[vm.currentChapter].title
             check(paperTitle.isNotBlank())
             report.put("paper_title", paperTitle)
@@ -180,18 +233,45 @@ internal object ReaderNavigationRuntimeChecks {
             Thread.sleep(1600)
             tap(bounds.exactCenterX(), bounds.exactCenterY())
             await("Return button click did not navigate") { vm.currentChapter == 20 }
-            test.runOnMainSync { vm.updateScrollMode(true) }
+            test.runOnMainSync { vm.settings.updateLayout { copy(scroll = true) } }
             Thread.sleep(500)
             test.runOnMainSync { vm.goToPosition(19,3,37) }
             await("Continuous reader jump failed") { vm.currentChapter == 19 && vm.currentBlock == 3 && vm.currentCharOffset == 37 }
             Thread.sleep(650)
             test.runOnMainSync { vm.goBackChapter() }
             await("Continuous reader return failed") { vm.currentChapter == 20 }
-            test.runOnMainSync { vm.updateScrollMode(false); vm.closeBook(); activity.finish() }
+            test.runOnMainSync { vm.settings.updateLayout { copy(scroll = false) }; vm.closeBook(); activity.finish() }
             await("Closed reader Activity did not finish destruction") {activity.isDestroyed}
             val closed = start().second
             Thread.sleep(700)
             check(closed.currentBook == null) { "Explicit close reopened reader" }
+            test.runOnMainSync {
+                closed.openFromPath(managedPath)
+                closed.cancelPendingBookOpen()
+                closed.openFromPath(managedPath)
+            }
+            await("Replacement open lost ownership") { closed.currentBook != null && !closed.isLoading }
+            val active = closed.currentBook
+            val saved = closed.currentChapter
+            val missing = File(context.cacheDir, "missing-${java.util.UUID.randomUUID()}.epub")
+            test.runOnMainSync { closed.openFromPath(missing.path) }
+            await("Open error not delivered") { !closed.isLoading && closed.errorMessage != null }
+            check(closed.currentBook === active && closed.currentChapter == saved && closed.originalBookPath == managedPath)
+            test.runOnMainSync { closed.dismissError() }
+            val damaged = File(context.cacheDir, "damaged.epub").apply { writeText("broken") }
+            val shelfBefore = RustBridge.loadLibrary(context.filesDir.path)
+            test.runOnMainSync { closed.openFromPath(damaged.path) }
+            await("Damaged EPUB was accepted") { !closed.isLoading && closed.errorMessage != null }
+            check(closed.currentBook === active && RustBridge.loadLibrary(context.filesDir.path) == shelfBefore)
+            test.runOnMainSync { closed.dismissError() }
+            report.put("invalid_import_preserves_shelf", true).put("obsolete_remote_cancelled", true)
+            verifyReadingTools(closed)
+            verifySpeechFailures(test)
+            report.put("offline_speech_lifecycle", true)
+            test.runOnMainSync { closed.closeBook() }
+            check(closed.annotations.config == null && !closed.speech.barVisible && closed.corrections.suggestions.isEmpty())
+            report.put("reader_tools", true)
+            report.put("superseded_open", true).put("failed_open_preserves_reader", true)
             report.put("passed",true).put("exact_startup_resume",true).put("cross_and_same_chapter_return",true).put("sequential_turn_has_no_history",true).put("remote_jump",true).put("encrypted_peer_progress",true).put("restart_history",true).put("explicit_close",true).put("long_press_location",true).put("round_button_click",true).put("continuous_reader",true)
         } catch (failure: Throwable) {
             report.put("passed",false).put("error",failure.stackTraceToString())
@@ -216,5 +296,84 @@ internal object ReaderNavigationRuntimeChecks {
         report.put("states",states)
         File(context.cacheDir,"navigation-verification.json").writeText(report.toString(2))
         test.finish(if(report.optBoolean("passed")) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {putString("stream",report.toString(2))})
+    }
+
+    private fun verifyReadingTools(vm: ReaderViewModel) = runBlocking {
+        withContext(Dispatchers.Main) {
+            val chapter = vm.currentChapter
+            val store = vm.annotations
+            store.reload()
+            if (!store.bookmarked(chapter)) store.toggleBookmark(chapter)
+            store.reload()
+            check(store.bookmarked(chapter))
+            store.removeBookmark(chapter)
+            store.removeBookmark(chapter)
+            val existing = checkNotNull(store.config).highlights.map { it.id }.toSet()
+            val blocks = checkNotNull(vm.currentBook).chapters[chapter].blocks
+            val block = blocks.indexOfFirst { readerSourceText(it).length >= 3 }
+            check(block >= 0) { "Missing text in test chapter" }
+            store.addHighlight(chapter, block, 0, block, 3, "Yellow", note = "initial note")
+            store.reload()
+            check(!store.bookmarked(chapter))
+            val id = checkNotNull(store.config).highlights.single { it.id !in existing }.id
+            check(checkNotNull(store.config).notes.any { it.highlightId == id && it.content == "initial note" })
+            store.saveNote(id, "test note")
+            store.reload()
+            check(checkNotNull(store.config).notes.any { it.highlightId == id && it.content == "test note" })
+            store.removeHighlight(id)
+            store.reload()
+            check(checkNotNull(store.config).highlights.none { it.id == id })
+            check(vm.errorMessage == null) { vm.errorMessage.orEmpty() }
+
+            val source = readerSourceText(blocks[block])
+            val first = source.substring(0, source.offsetByCodePoints(0, 1))
+            val item = CscBlockCorrection(chapter, block, 0, 0, first, "甲", 0.99f)
+            store.saveCorrection(item, CorrectionStatus.REJECTED)
+            store.saveCorrection(item.copy(corrected = "乙"), CorrectionStatus.IGNORED)
+            store.reload()
+            val record = checkNotNull(store.config).corrections.single {
+                it.chapter == chapter && it.blockIdx == block && it.charOffset == 0
+            }
+            check(record.original == first && record.corrected == "乙" && record.status == "ignored")
+
+            val player = vm.speech.player
+            player.start(listOf(ContentBlock.BlankLine))
+            check(player.chapterFinished && !player.playing.value)
+            vm.speech.closeBar()
+            check(!player.chapterFinished)
+        }
+    }
+
+    private fun verifySpeechFailures(test: Instrumentation) = runBlocking {
+        withContext(Dispatchers.Main) {
+            val pending = CompletableDeferred<Continuation<ByteArray?>>()
+            val engine = object : SpeechEngine {
+                var closed = false
+                override suspend fun synthesize(text: String, voice: String, rate: Int, volume: Int): ByteArray? {
+                    if (text == "failure") return null
+                    return suspendCoroutine { pending.complete(it) }
+                }
+                override fun shutdown() { closed = true }
+            }
+            val player = TtsManager(test.targetContext, engine)
+            fun read(text: String) = player.start(listOf(ContentBlock.Paragraph(listOf(TextSpan(text)))))
+            try {
+                read("failure")
+                withTimeout(3000) { player.playing.first { !it } }
+                check(!player.chapterFinished && player.status.value == I18n.t("tts.error_synthesis_failed"))
+                read("late")
+                val reply = withTimeout(3000) { pending.await() }
+                player.pause()
+                check(player.paused.value)
+                player.stop()
+                reply.resume(null)
+                yield()
+                check(!player.playing.value && !player.paused.value && !player.chapterFinished)
+                check(player.status.value.isEmpty())
+            } finally {
+                player.destroy()
+            }
+            check(engine.closed)
+        }
     }
 }

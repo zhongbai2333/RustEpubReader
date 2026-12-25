@@ -26,33 +26,6 @@ macro_rules! jni_string_or_null {
     };
 }
 
-#[allow(unused_macros)]
-/// Safely lock a mutex, returning null_mut() jstring on failure.
-macro_rules! lock_or_null {
-    ($mutex:expr) => {
-        match $mutex.lock() {
-            Ok(guard) => guard,
-            Err(e) => {
-                dbg_log!("Mutex lock poisoned: {}", e);
-                return std::ptr::null_mut();
-            }
-        }
-    };
-}
-
-#[allow(unused_macros)]
-/// Safely lock a mutex, returning () on failure (for void JNI functions).
-macro_rules! lock_or_return {
-    ($mutex:expr) => {
-        match $mutex.lock() {
-            Ok(guard) => guard,
-            Err(e) => {
-                dbg_log!("Mutex lock poisoned: {}", e);
-                return;
-            }
-        }
-    };
-}
 use reader_core::library::Library;
 // Propagate IO failures as Java exceptions; never report a successful mutation.
 macro_rules! checked_storage {
@@ -70,7 +43,6 @@ macro_rules! checked_storage {
 mod image_transport;
 
 use reader_core::base64_encode;
-use reader_core::sharing::protocol::Message;
 use reader_core::sharing::{
     auto_sync_session, connect_to_peer, handle_client, resolve_broadcast_addr, start_broadcast,
     start_listener, start_server, DiscoveredPeer, DiscoveryAnnouncement, PeerStore,
@@ -151,6 +123,26 @@ fn book_entry_to_android_json(
         "last_chapter_title": entry.last_chapter_title.clone(),
         "lastOpened": to_android_last_opened(entry.last_opened),
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_floatingDelayMs(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    speed: i32,
+    image_seconds: i32,
+    after_manual_turn: jboolean,
+) -> jni::sys::jlong {
+    let Ok(value) = env.get_string(&text) else {
+        return 0;
+    };
+    let text: String = value.into();
+    reader_core::floating::PageTiming::from(text.as_str()).delay_ms(
+        speed,
+        image_seconds,
+        after_manual_turn != 0,
+    ) as jni::sys::jlong
 }
 
 static OPEN_OPERATIONS: Lazy<reader_core::open_operation::Registry> = Lazy::new(Default::default);
@@ -488,104 +480,33 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_addOrUpdateBook(
 
     github_sync::seed_local(&data_dir, &path);
     let mut library = checked_storage!(env, Library::load_from(&data_dir));
-    let entry = checked_storage!(
-        env,
-        library.add_or_update(&data_dir, title, path, chapter as usize, chapter_title_opt)
-    );
+    let chapter = chapter.max(0) as usize;
+    let entry = if library.books.iter().any(|entry| entry.path == path) {
+        checked_storage!(
+            env,
+            library.add_or_update(&data_dir, title, path, chapter, chapter_title_opt)
+        )
+    } else {
+        let (entry, book) = checked_storage!(
+            env,
+            library.import_epub(
+                &data_dir,
+                std::path::Path::new(&path),
+                Some(title),
+                chapter,
+                chapter_title_opt,
+            )
+        );
+        if let Ok(mut cache) = BOOK_CACHE.lock() {
+            cache.put(entry.path.clone(), Arc::new(book));
+        }
+        entry
+    };
     let json_str = book_entry_to_android_json(&data_dir, &entry).to_string();
     jni_string_or_null!(env, json_str)
 }
 
-/// Update the current chapter for a book.
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_updateChapter(
-    mut env: JNIEnv,
-    _class: JClass,
-    data_dir: JString,
-    path: JString,
-    chapter: jni::sys::jint,
-    chapter_title: JString,
-) {
-    let data_dir: String = match env.get_string(&data_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-    let path: String = match env.get_string(&path) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-    let chapter_title: String = match env.get_string(&chapter_title) {
-        Ok(s) => s.into(),
-        Err(_) => String::new(),
-    };
-    let chapter_title_opt = if chapter_title.trim().is_empty() {
-        None
-    } else {
-        Some(chapter_title)
-    };
-
-    let store = get_peer_store(&data_dir);
-    let device = store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .device_id
-        .clone();
-    if let Some(record) = checked_storage!(
-        env,
-        github_sync::commit_local(
-            &data_dir,
-            &device,
-            &path,
-            chapter.max(0) as usize,
-            chapter_title_opt,
-            0,
-            0
-        )
-    ) {
-        let mut live = store.lock().unwrap_or_else(|e| e.into_inner());
-        let versions =
-            std::iter::once((record.progress.book_hash.clone(), record.version)).collect();
-        live.merge_progress_versioned(&[record.progress], &versions);
-        live.save(&data_dir);
-    }
-}
-
 /// Update the stable content locator for a book.
-/// Accept already-merged peer progress without generating a local progress revision.
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_applyRemotePosition(
-    mut env: JNIEnv,
-    _class: JClass,
-    data_dir: JString,
-    path: JString,
-    chapter: jni::sys::jint,
-    chapter_title: JString,
-    block: jni::sys::jint,
-    char_offset: jni::sys::jint,
-) {
-    let Ok(data_dir) = env.get_string(&data_dir).map(String::from) else {
-        return;
-    };
-    let Ok(path) = env.get_string(&path).map(String::from) else {
-        return;
-    };
-    let title = env
-        .get_string(&chapter_title)
-        .map(String::from)
-        .unwrap_or_default();
-    checked_storage!(
-        env,
-        checked_storage!(env, Library::load_from(&data_dir)).apply_position(
-            &data_dir,
-            &path,
-            chapter.max(0) as usize,
-            (!title.is_empty()).then_some(title),
-            block.max(0) as usize,
-            char_offset.max(0) as usize,
-        )
-    );
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_updatePosition(
     mut env: JNIEnv,
@@ -596,14 +517,15 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_updatePosition(
     chapter_title: JString,
     block: jni::sys::jint,
     char_offset: jni::sys::jint,
-) {
+    edited_at: jni::sys::jlong,
+) -> jboolean {
     let data_dir: String = match env.get_string(&data_dir) {
         Ok(s) => s.into(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
     let path: String = match env.get_string(&path) {
         Ok(s) => s.into(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
     let chapter_title: String = env
         .get_string(&chapter_title)
@@ -614,47 +536,20 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_updatePosition(
     let block = block.max(0) as usize;
     let char_offset = char_offset.max(0) as usize;
 
-    let store = get_peer_store(&data_dir);
-    let device = store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .device_id
-        .clone();
-    if let Some(record) = checked_storage!(
+    checked_storage!(
         env,
         github_sync::commit_local(
             &data_dir,
-            &device,
             &path,
-            chapter,
+            reader_core::library::ReaderLocation {
+                chapter,
+                block,
+                char_offset
+            },
             chapter_title,
-            block,
-            char_offset
+            edited_at.max(0) as u64,
         )
-    ) {
-        let mut live = store.lock().unwrap_or_else(|e| e.into_inner());
-        let versions =
-            std::iter::once((record.progress.book_hash.clone(), record.version)).collect();
-        live.merge_progress_versioned(&[record.progress], &versions);
-        live.save(&data_dir);
-    }
-}
-
-/// Remove a book from the library by index.
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_removeBook(
-    mut env: JNIEnv,
-    _class: JClass,
-    data_dir: JString,
-    index: jni::sys::jint,
-) {
-    let data_dir: String = match env.get_string(&data_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-
-    let mut library = checked_storage!(env, Library::load_from(&data_dir));
-    checked_storage!(env, library.remove(&data_dir, index as usize));
+    ) as jboolean
 }
 
 /// Remove a book from the library by absolute path.
@@ -830,12 +725,6 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_startSharingServer
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    dbg_log!(
-        "JNI startSharingServer: data_dir={} books_dir={} pin='{}'",
-        data_dir,
-        books_dir,
-        pin
-    );
     let initial_extra_paths = checked_storage!(env, collect_library_book_paths(&data_dir));
     dbg_log!(
         "JNI startSharingServer: initial library fallback paths={} ",
@@ -957,11 +846,85 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_stopSharingServer(
     }
 }
 
-/// Connect to a peer and sync. Returns JSON: {"ok": true, "books": [...]} or {"error": "..."}.
-/// Parameters: addr, pin, device_id, data_dir, books_dir
+enum PeerReply {
+    Books,
+    Status,
+}
+
+/// Keep both JNI wire formats while running one connection and merge path.
+fn sync_peer(
+    mut env: JNIEnv,
+    [addr, pin_str, device_id_str, data_dir, books_dir]: [JString; 5],
+    reply: PeerReply,
+) -> jstring {
+    let addr: String = match env.get_string(&addr) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let pin_str: String = match env.get_string(&pin_str) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let device_id_str: String = match env.get_string(&device_id_str) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let data_dir: String = match env.get_string(&data_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let books_dir: String = match env.get_string(&books_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let extra_book_paths = checked_storage!(env, collect_library_book_paths(&data_dir));
+
+    let live = get_peer_store(&data_dir);
+    let baseline = live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut store = baseline.clone();
+    let merge = |session: &PeerStore| {
+        live.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge_session_since(session, &baseline, &data_dir)
+    };
+    let result = connect_to_peer(
+        &addr,
+        &mut store,
+        &data_dir,
+        (!device_id_str.is_empty()).then_some(device_id_str.as_str()),
+        (!pin_str.is_empty()).then_some(pin_str.as_str()),
+    );
+    let json = match result {
+        Ok((mut stream, key, mut send, mut receive)) => {
+            // Pairing succeeds independently of the subsequent book transfer.
+            merge(&store);
+            let sync = auto_sync_session(
+                &mut stream,
+                &key,
+                &mut send,
+                &mut receive,
+                &mut store,
+                &data_dir,
+                &books_dir,
+                &extra_book_paths,
+            );
+            merge(&store);
+            match sync {
+                Ok((_, books)) => match reply {
+                    PeerReply::Books => serde_json::json!(books),
+                    PeerReply::Status => serde_json::json!({"ok":true}),
+                },
+                Err(error) => serde_json::json!({"ok":false,"error":error,"phase":"sync"}),
+            }
+        }
+        Err(error) => serde_json::json!({"ok":false,"error":error,"phase":"connect"}),
+    };
+    jni_string_or_null!(env, json.to_string())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_connectAndListBooks(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     addr: JString,
     pin_str: JString,
@@ -969,225 +932,16 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_connectAndListBook
     data_dir: JString,
     books_dir: JString,
 ) -> jstring {
-    let addr: String = match env.get_string(&addr) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let pin_str: String = match env.get_string(&pin_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let device_id_str: String = match env.get_string(&device_id_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let data_dir: String = match env.get_string(&data_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let books_dir: String = match env.get_string(&books_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let extra_book_paths = checked_storage!(env, collect_library_book_paths(&data_dir));
-
-    let store_arc = get_peer_store(&data_dir);
-    let mut store = store_arc
-        .lock()
-        .unwrap_or_else(|e| {
-            dbg_log!("PeerStore lock poisoned, recovering: {}", e);
-            e.into_inner()
-        })
-        .clone();
-    let pairing_baseline = store.clone();
-    let pin_opt = if pin_str.is_empty() {
-        None
-    } else {
-        Some(pin_str.as_str())
-    };
-    let dev_id_opt = if device_id_str.is_empty() {
-        None
-    } else {
-        Some(device_id_str.as_str())
-    };
-    dbg_log!(
-        "JNI connectAndListBooks: addr={} pin='{}' device_id={:?} fallback_paths={}",
-        addr,
-        pin_opt.unwrap_or("(none)"),
-        dev_id_opt,
-        extra_book_paths.len()
-    );
-    match connect_to_peer(&addr, &mut store, &data_dir, dev_id_opt, pin_opt) {
-        Ok((mut stream, aes_key, mut send_ctr, mut recv_ctr)) => {
-            dbg_log!("JNI connectAndListBooks: connect_to_peer OK, starting sync...");
-            store_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .merge_session_since(&store, &pairing_baseline, &data_dir);
-            match auto_sync_session(
-                &mut stream,
-                &aes_key,
-                &mut send_ctr,
-                &mut recv_ctr,
-                &mut store,
-                &data_dir,
-                &books_dir,
-                &extra_book_paths,
-            ) {
-                Ok((_changed_progress, fetched_books)) => {
-                    dbg_log!(
-                        "JNI connectAndListBooks: sync OK, {} books fetched",
-                        fetched_books.len()
-                    );
-                    // Keep in-memory global store in sync with the latest merged progress/pairing state.
-                    store_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge_session_since(&store, &pairing_baseline, &data_dir);
-                    let json =
-                        serde_json::to_string(&fetched_books).unwrap_or_else(|_| "[]".into());
-                    jni_string_or_null!(env, &json)
-                }
-                Err(e) => {
-                    dbg_log!("JNI connectAndListBooks: sync error: {}", e);
-                    // Even on error, store may have partial updates; keep global cache consistent.
-                    store_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge_session_since(&store, &pairing_baseline, &data_dir);
-                    let json = serde_json::json!({"error": e, "phase": "sync"});
-                    jni_string_or_null!(env, json.to_string())
-                }
-            }
-        }
-        Err(e) => {
-            dbg_log!("JNI connectAndListBooks: connect error: {}", e);
-            let json = serde_json::json!({"error": e, "phase": "connect"});
-            jni_string_or_null!(env, json.to_string())
-        }
-    }
+    sync_peer(
+        env,
+        [addr, pin_str, device_id_str, data_dir, books_dir],
+        PeerReply::Books,
+    )
 }
 
-/// Request and download a book from a peer by hash.
-/// Note: with the new encrypted protocol, this does a full connect+auth cycle.
-/// Returns JSON: {"ok": true, "path": "..."} or {"ok": false, "error": "..."}
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_requestBookFromPeer(
-    mut env: JNIEnv,
-    _class: JClass,
-    addr: JString,
-    pin_str: JString,
-    device_id_str: JString,
-    data_dir: JString,
-    books_dir: JString,
-    hash: JString,
-) -> jstring {
-    let addr: String = match env.get_string(&addr) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let pin_str: String = match env.get_string(&pin_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let device_id_str: String = match env.get_string(&device_id_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let data_dir: String = match env.get_string(&data_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let _books_dir: String = match env.get_string(&books_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let hash: String = match env.get_string(&hash) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    let store_arc = get_peer_store(&data_dir);
-    let mut store = store_arc
-        .lock()
-        .unwrap_or_else(|e| {
-            dbg_log!("PeerStore lock poisoned, recovering: {}", e);
-            e.into_inner()
-        })
-        .clone();
-    let pairing_baseline = store.clone();
-    let pin_opt = if pin_str.is_empty() {
-        None
-    } else {
-        Some(pin_str.as_str())
-    };
-    let dev_id_opt = if device_id_str.is_empty() {
-        None
-    } else {
-        Some(device_id_str.as_str())
-    };
-
-    match connect_to_peer(&addr, &mut store, &data_dir, dev_id_opt, pin_opt) {
-        Ok((mut stream, aes_key, mut send_ctr, mut recv_ctr)) => {
-            store_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .merge_session_since(&store, &pairing_baseline, &data_dir);
-            use reader_core::sharing::crypto;
-            if crypto::write_encrypted_message(
-                &mut stream,
-                &Message::RequestBook { hash: hash.clone() },
-                &aes_key,
-                &mut send_ctr,
-            )
-            .is_ok()
-            {
-                match crypto::read_encrypted_message(&mut stream, &aes_key, &mut recv_ctr) {
-                    Ok(Message::BookData { title, .. }) => {
-                        if let Ok(data) =
-                            crypto::read_encrypted_raw(&mut stream, &aes_key, &mut recv_ctr)
-                        {
-                            let mut library = checked_storage!(env, Library::load_from(&data_dir));
-                            let entry = checked_storage!(
-                                env,
-                                library.add_or_update_from_bytes(
-                                    &data_dir,
-                                    title.clone(),
-                                    &data,
-                                    0,
-                                    None,
-                                )
-                            );
-                            let json = serde_json::json!({
-                                "ok": true,
-                                "path": entry.path,
-                                "title": entry.title,
-                                "id": entry.id,
-                            });
-                            return jni_string_or_null!(env, json.to_string());
-                        }
-                    }
-                    Ok(Message::BookNotFound { .. }) => {
-                        let json = serde_json::json!({"ok": false, "error": "Book not found"});
-                        return jni_string_or_null!(env, json.to_string());
-                    }
-                    _ => {}
-                }
-            }
-            let json = serde_json::json!({"ok": false, "error": "Download failed"});
-            jni_string_or_null!(env, json.to_string())
-        }
-        Err(e) => {
-            let json = serde_json::json!({"ok": false, "error": e});
-            jni_string_or_null!(env, json.to_string())
-        }
-    }
-}
-
-/// Sync reading progress with a peer. Returns JSON: {"ok": true} or {"ok": false, "error": "..."}
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_syncProgressWithPeer(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     addr: JString,
     pin_str: JString,
@@ -1195,93 +949,11 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_syncProgressWithPe
     data_dir: JString,
     books_dir: JString,
 ) -> jstring {
-    let addr: String = match env.get_string(&addr) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let pin_str: String = match env.get_string(&pin_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let device_id_str: String = match env.get_string(&device_id_str) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let data_dir: String = match env.get_string(&data_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let books_dir: String = match env.get_string(&books_dir) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let extra_book_paths = checked_storage!(env, collect_library_book_paths(&data_dir));
-
-    let store_arc = get_peer_store(&data_dir);
-    let mut store = store_arc
-        .lock()
-        .unwrap_or_else(|e| {
-            dbg_log!("PeerStore lock poisoned, recovering: {}", e);
-            e.into_inner()
-        })
-        .clone();
-    let pairing_baseline = store.clone();
-    let pin_opt = if pin_str.is_empty() {
-        None
-    } else {
-        Some(pin_str.as_str())
-    };
-    let dev_id_opt = if device_id_str.is_empty() {
-        None
-    } else {
-        Some(device_id_str.as_str())
-    };
-
-    match connect_to_peer(&addr, &mut store, &data_dir, dev_id_opt, pin_opt) {
-        Ok((mut stream, aes_key, mut send_ctr, mut recv_ctr)) => {
-            store_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .merge_session_since(&store, &pairing_baseline, &data_dir);
-            match auto_sync_session(
-                &mut stream,
-                &aes_key,
-                &mut send_ctr,
-                &mut recv_ctr,
-                &mut store,
-                &data_dir,
-                &books_dir,
-                &extra_book_paths,
-            ) {
-                Ok(_) => {
-                    // Keep in-memory global store in sync with latest merged progress.
-                    store_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge_session_since(&store, &pairing_baseline, &data_dir);
-                    let json = serde_json::json!({"ok": true});
-                    jni_string_or_null!(env, json.to_string())
-                }
-                Err(e) => {
-                    // Even on error, store may have partial updates; keep global cache consistent.
-                    store_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge_session_since(&store, &pairing_baseline, &data_dir);
-                    let json = serde_json::json!({"ok": false, "error": e, "phase": "sync"});
-                    jni_string_or_null!(env, json.to_string())
-                }
-            }
-        }
-        Err(e) => {
-            store_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .merge_session_since(&store, &pairing_baseline, &data_dir);
-            let json = serde_json::json!({"ok": false, "error": e, "phase": "connect"});
-            jni_string_or_null!(env, json.to_string())
-        }
-    }
+    sync_peer(
+        env,
+        [addr, pin_str, device_id_str, data_dir, books_dir],
+        PeerReply::Status,
+    )
 }
 
 /// Get list of paired devices as JSON array.
@@ -1453,11 +1125,7 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_getSyncedProgress(
     );
     let progress: Vec<_> = committed
         .into_iter()
-        .map(|notice| {
-            let mut value = serde_json::to_value(notice.record.progress).unwrap();
-            value["path"] = serde_json::json!(notice.path);
-            value
-        })
+        .map(|notice| notice.record.progress.viewport_notice(&notice.path))
         .collect();
     let json = serde_json::to_string(&progress).unwrap_or_else(|_| "[]".into());
     jni_string_or_null!(env, &json)
@@ -1675,6 +1343,7 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_searchBook(
                 "chapterTitle": r.chapter_title,
                 "blockIndex": r.block_index,
                 "context": r.context,
+                "charOffset": r.char_offset,
                 "matchStart": r.match_start,
                 "matchLen": r.match_len,
             })
@@ -2074,42 +1743,25 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_upsertCorrection(
         None => return std::ptr::null_mut(),
     };
 
-    #[derive(serde::Deserialize)]
-    struct CorrInput {
-        chapter: usize,
-        block_idx: usize,
-        char_offset: usize,
-        original: String,
-        corrected: String,
-        status: String,
-    }
-
-    let input: CorrInput = match serde_json::from_str(&payload) {
+    let input: reader_core::library::CorrectionRecord = match serde_json::from_str(&payload) {
         Ok(v) => v,
         Err(_) => return std::ptr::null_mut(),
     };
 
+    let status = input.status.clone();
     if let Some(existing) = cfg.corrections.iter_mut().find(|r| {
         r.chapter == input.chapter
             && r.block_idx == input.block_idx
             && r.char_offset == input.char_offset
     }) {
-        existing.status = input.status.clone();
+        // A newer model may suggest a different replacement at the same location.
+        *existing = input;
     } else {
-        cfg.corrections
-            .push(reader_core::library::CorrectionRecord {
-                chapter: input.chapter,
-                block_idx: input.block_idx,
-                char_offset: input.char_offset,
-                original: input.original,
-                corrected: input.corrected,
-                status: input.status.clone(),
-            });
+        cfg.corrections.push(input);
     }
 
     checked_storage!(env, cfg.save(&data_dir));
-
-    jni_string_or_null!(env, input.status)
+    jni_string_or_null!(env, status)
 }
 
 mod github_sync;

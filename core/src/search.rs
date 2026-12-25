@@ -1,5 +1,6 @@
 //! Book content and library metadata search engine.
-use crate::epub::{ContentBlock, EpubBook};
+use crate::epub::EpubBook;
+use regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Debug)]
 pub struct SearchResult {
@@ -7,6 +8,9 @@ pub struct SearchResult {
     pub chapter_title: String,
     pub block_index: usize,
     pub context: String,
+    /// Unicode scalar offset from the start of the original block, for navigation.
+    pub char_offset: usize,
+    /// UTF-8 byte range in the original block, retained for bridge compatibility.
     pub match_start: usize,
     pub match_len: usize,
 }
@@ -28,11 +32,7 @@ pub fn search_book_checked(
         return Ok(results);
     }
 
-    let query_cmp = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
+    let pattern = literal_pattern(query, case_sensitive)?;
 
     for ch_idx in 0..book.chapters.len() {
         if cancelled() {
@@ -40,57 +40,91 @@ pub fn search_book_checked(
         }
         let chapter = book.chapter(ch_idx)?;
         for (blk_idx, block) in chapter.blocks.iter().enumerate() {
-            let text = block_text(block);
-            if text.is_empty() {
-                continue;
+            if cancelled() {
+                return Err("Search cancelled".into());
             }
-
-            let search_text = if case_sensitive {
-                text.clone()
-            } else {
-                text.to_lowercase()
-            };
-            let mut start = 0;
-            while let Some(pos) = search_text[start..].find(&query_cmp) {
-                let abs_pos = start + pos;
-                let ctx_start = text
-                    .char_indices()
-                    .rev()
-                    .filter(|&(i, _)| i <= abs_pos)
-                    .nth(20)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let ctx_end = text
-                    .char_indices()
-                    .filter(|&(i, _)| i >= abs_pos + query.len())
-                    .nth(20)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                let context = text[ctx_start..ctx_end].to_string();
-
-                results.push(SearchResult {
-                    chapter_index: ch_idx,
-                    chapter_title: chapter.title.clone(),
-                    block_index: blk_idx,
-                    context,
-                    match_start: abs_pos,
-                    match_len: query.len(),
-                });
+            let text = block.source_text();
+            for result in block_matches(&text, &pattern, ch_idx, &chapter.title, blk_idx) {
+                results.push(result);
                 if results.len() >= 1000 {
                     return Ok(results);
                 }
-                start = abs_pos + query.len();
             }
         }
     }
     Ok(results)
 }
 
-fn block_text(block: &ContentBlock) -> String {
-    match block {
-        ContentBlock::Paragraph { spans, .. } | ContentBlock::Heading { spans, .. } => {
-            spans.iter().map(|s| s.text.as_str()).collect()
+// Match on the source itself. Lowercasing a query or block can change its
+// UTF-8 length and invalidate both slice boundaries and reading coordinates.
+fn literal_pattern(query: &str, case_sensitive: bool) -> Result<Regex, String> {
+    RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn block_matches<'a>(
+    text: &'a str,
+    pattern: &'a Regex,
+    chapter_index: usize,
+    title: &'a str,
+    block_index: usize,
+) -> impl Iterator<Item = SearchResult> + 'a {
+    let mut previous = 0;
+    let mut char_offset = 0;
+    pattern.find_iter(text).map(move |hit| {
+        // Count each scalar once even in a long paragraph with many matches.
+        char_offset += text[previous..hit.start()].chars().count();
+        previous = hit.start();
+        let left = text[..hit.start()]
+            .char_indices()
+            .rev()
+            .nth(19)
+            .map_or(0, |(index, _)| index);
+        let right = text[hit.end()..]
+            .char_indices()
+            .nth(20)
+            .map_or(text.len(), |(index, _)| hit.end() + index);
+        SearchResult {
+            chapter_index,
+            chapter_title: title.to_owned(),
+            block_index,
+            context: text[left..right].to_owned(),
+            char_offset,
+            match_start: hit.start(),
+            match_len: hit.len(),
         }
-        _ => String::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_folding_preserves_original_byte_and_scalar_positions() {
+        let text = "📚前K中文K";
+        let pattern = literal_pattern("K", false).unwrap();
+        let hits: Vec<_> = block_matches(text, &pattern, 1, "title", 2).collect();
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].char_offset, hits[1].char_offset), (2, 5));
+        assert_eq!((hits[0].match_len, hits[1].match_len), (3, 1));
+        for hit in hits {
+            assert!(text
+                .get(hit.match_start..hit.match_start + hit.match_len)
+                .is_some());
+            assert_eq!(hit.context, text);
+        }
+    }
+
+    #[test]
+    fn queries_are_literal_and_context_is_bounded_by_scalars() {
+        let text = format!("{}[A]. [a].{}", "前".repeat(30), "后".repeat(30));
+        let pattern = literal_pattern("[A].", true).unwrap();
+        let hits: Vec<_> = block_matches(&text, &pattern, 0, "", 0).collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].context.chars().count(), 44);
+        assert_eq!(hits[0].char_offset, 30);
     }
 }

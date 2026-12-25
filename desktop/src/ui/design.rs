@@ -529,6 +529,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Floating,
     Book,
     Sync,
     Search,
@@ -538,6 +539,8 @@ pub enum Icon {
     Back,
     Return,
     Audio,
+    Eye { hidden: bool },
+    Pin { pinned: bool },
     Close,
     Bookmark,
     More,
@@ -558,6 +561,14 @@ pub fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color3
         ));
     };
     match icon {
+        Icon::Floating => {
+            line(&[(-9., 6.), (-9., -7.), (9., -7.), (9., -2.)]);
+            p.rect_filled(
+                egui::Rect::from_min_max(pt(-2., 0.), pt(10., 8.)),
+                2.,
+                color,
+            );
+        }
         Icon::Export | Icon::Import => {
             line(&[(-8., 1.), (-8., 8.), (8., 8.), (8., 1.)]);
             if matches!(icon, Icon::Export) {
@@ -669,6 +680,71 @@ pub fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color3
         Icon::Back => {
             line(&[(-1., -7.), (-8., 0.), (-1., 7.)]);
             line(&[(-8., 0.), (9., 0.)]);
+        }
+        Icon::Eye { hidden } => {
+            let curve = |points| {
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    points,
+                    false,
+                    Color32::TRANSPARENT,
+                    s,
+                ));
+            };
+            for sign in [-1., 1.] {
+                let at = |x: f32, y: f32| pt(sign * x, sign * y);
+                if hidden {
+                    // Leave a gap on both sides of the slash.
+                    curve([at(-3., -5.6), at(2., -7.4), at(7., -5.), at(10., 0.)]);
+                    curve([at(10., 0.), at(9., 1.8), at(7.8, 3.), at(6., 4.3)]);
+                } else {
+                    curve([at(-10., 0.), at(-5., -8.5), at(5., -8.5), at(10., 0.)]);
+                }
+            }
+            if hidden {
+                line(&[(-8., -8.), (8., 8.)]);
+            } else {
+                p.circle_stroke(c, 2.6, s);
+            }
+        }
+        Icon::Pin { pinned } => {
+            let at = |x: f32, y: f32| {
+                if pinned {
+                    pt(x, y)
+                } else {
+                    pt(0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y)
+                }
+            };
+            p.line_segment([at(0., 3.), at(0., 10.)], s);
+            if pinned {
+                p.rect_filled(
+                    egui::Rect::from_center_size(pt(0., -7.), egui::vec2(11., 3.)),
+                    1.,
+                    color,
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(pt(0., -3.), egui::vec2(7., 7.)),
+                    0.,
+                    color,
+                );
+                p.add(egui::Shape::convex_polygon(
+                    vec![pt(-3.5, -1.), pt(3.5, -1.), pt(7., 3.), pt(-7., 3.)],
+                    color,
+                    Stroke::NONE,
+                ));
+            } else {
+                p.line_segment([at(-5., -8.), at(5., -8.)], s);
+                p.add(egui::Shape::line(
+                    vec![
+                        at(-3., -8.),
+                        at(-3., -0.5),
+                        at(-6.5, 3.),
+                        at(6.5, 3.),
+                        at(3., -0.5),
+                        at(3., -8.),
+                    ],
+                    s,
+                ));
+            }
         }
         Icon::Close => {
             line(&[(-5., -5.), (5., 5.)]);

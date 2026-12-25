@@ -87,8 +87,8 @@ interchangeable persisted scalar coordinates.
   the frame loop invokes it. Extraction preserves the existing settings behavior
   and does not claim that global settings now share the safe book-store policy.
 - Android `BookOpeningSession` owns the opening job, native cancellation ticket
-  and late-result generation. ReaderViewModel owns UI state and routes the
-  session callbacks. A finished old job cannot clear a newer ticket.
+  and late-result generation. `BookOpener` coordinates the native open and passes the result
+  to `ReaderViewModel` for presentation. A finished old job cannot clear a newer ticket.
 - iOS `LibraryBackup.swift` owns the native backup screen; `CoreStore` remains
   the serialized bridge boundary. The extraction does not add another library
   or account instance.
@@ -96,8 +96,8 @@ interchangeable persisted scalar coordinates.
   bounded shelf-cover workers/caches own cover work. Native view state remains
   on each platform; no WebView is introduced.
 
-Each extraction or contract change has its own source-bound checks. An earlier
-full-workspace test or simulator screenshot does not verify a later source tree.
+See [local mobile checks](MOBILE_RUNTIME_CI.md) for the navigation and
+selection cases that exercise these boundaries.
 
 ## Offline native corpus checks
 

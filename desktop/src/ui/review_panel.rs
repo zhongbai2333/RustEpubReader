@@ -4,131 +4,12 @@ use std::cell::Cell;
 use crate::app::ReaderApp;
 use eframe::egui;
 
-/// Parsed review card from a paragraph text like:
-/// "1. 【内容】 作者：xxx | 时间：xxx | 赞：52"
-struct ReviewCard {
-    #[allow(dead_code)]
-    index: usize,
-    content: String,
-    author: String,
-    timestamp: String,
-    likes: usize,
-}
-
-/// Try to parse a review paragraph into structured card data.
-fn parse_review_card(text: &str) -> Option<ReviewCard> {
-    let trimmed = text.trim();
-
-    // Extract index: "1. ..."
-    let dot_pos = trimmed.find('.')?;
-    let index = trimmed[..dot_pos].trim().parse::<usize>().ok()?;
-    let rest = trimmed[dot_pos + 1..].trim();
-
-    // Split by " | " or " ｜ "
-    let parts: Vec<&str> = rest.split(['|', '｜']).collect();
-    if parts.len() < 3 {
-        return None;
-    }
-
-    // Last part: "赞：52"
-    let likes_part = parts.last()?.trim();
-    let likes_str = likes_part
-        .strip_prefix("赞：")
-        .or_else(|| likes_part.strip_prefix("赞:"))?
-        .trim();
-    let likes = likes_str.parse::<usize>().ok()?;
-
-    // Second-to-last part: "时间：1770036499"
-    let time_part = parts[parts.len() - 2].trim();
-    let timestamp = time_part
-        .strip_prefix("时间：")
-        .or_else(|| time_part.strip_prefix("时间:"))?
-        .trim()
-        .to_string();
-
-    // First part: "【内容】 作者：吃草莓布丁吗"
-    let first_part = parts[0].trim();
-    const AUTHOR_FULL: &str = "作者："; // full-width colon (9 bytes)
-    const AUTHOR_ASCII: &str = "作者:"; // ASCII colon (7 bytes)
-    let (author_pos, author_marker_len) = if let Some(p) = first_part.rfind(AUTHOR_FULL) {
-        (p, AUTHOR_FULL.len())
-    } else {
-        let p = first_part.rfind(AUTHOR_ASCII)?;
-        (p, AUTHOR_ASCII.len())
-    };
-    let content = first_part[..author_pos].trim().to_string();
-    let author = first_part[author_pos + author_marker_len..]
-        .trim()
-        .to_string();
-
-    Some(ReviewCard {
-        index,
-        content,
-        author,
-        timestamp,
-        likes,
-    })
-}
-
-/// Convert a Unix timestamp string (or any string) to human-readable format.
-fn format_timestamp(s: &str) -> String {
-    if let Ok(ts) = s.parse::<u64>() {
-        format_unix_timestamp(ts)
-    } else {
-        s.to_string()
-    }
-}
-
-fn format_unix_timestamp(ts: u64) -> String {
-    const SECONDS_PER_DAY: u64 = 86400;
-    let mut days = ts / SECONDS_PER_DAY;
-    let rem = ts % SECONDS_PER_DAY;
-    let mut year: u64 = 1970;
-    loop {
-        let dim = if is_leap_year(year) { 366 } else { 365 };
-        if days < dim {
-            break;
-        }
-        days -= dim;
-        year += 1;
-    }
-    let month_days = [
-        31,
-        if is_leap_year(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1;
-    let mut day = days as u32;
-    for dim in month_days.iter() {
-        if day < *dim {
-            break;
-        }
-        day -= *dim;
-        month += 1;
-    }
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        year,
-        month,
-        day + 1,
-        hour,
-        minute
-    )
-}
-
-fn is_leap_year(y: u64) -> bool {
-    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+fn format_timestamp(raw: &str) -> String {
+    raw.parse::<i64>()
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| raw.to_owned())
 }
 
 /// Estimate how many lines of text fit in the given width.
@@ -150,8 +31,8 @@ fn estimate_block_height(
     content_width: f32,
 ) -> f32 {
     match block {
-        reader_core::epub::ContentBlock::Heading { level, spans, .. } => {
-            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        reader_core::epub::ContentBlock::Heading { level, .. } => {
+            let text = block.source_text();
             let size = match level {
                 1 => 18.0,
                 2 => 16.0,
@@ -160,8 +41,8 @@ fn estimate_block_height(
             let lines = estimate_text_lines(&text, size, content_width);
             lines * size + 6.0 // trailing space
         }
-        reader_core::epub::ContentBlock::Paragraph { spans, .. } => {
-            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        reader_core::epub::ContentBlock::Paragraph { .. } => {
+            let text = block.source_text();
             if text.trim().is_empty() {
                 return 0.0;
             }
@@ -433,7 +314,8 @@ impl ReaderApp {
                                     }
 
                                     // Try to render as review card
-                                    if let Some(card) = parse_review_card(&text) {
+                                    if let Some(card) = reader_core::epub::ReviewCard::parse(&text)
+                                    {
                                         let card_bg = ui.visuals().extreme_bg_color;
                                         let frame = egui::Frame::new()
                                             .fill(card_bg)
@@ -445,7 +327,7 @@ impl ReaderApp {
                                             // Author
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(&card.author)
+                                                    egui::RichText::new(card.author)
                                                         .size(13.0)
                                                         .color(egui::Color32::from_rgb(
                                                             64, 128, 200,
@@ -455,11 +337,11 @@ impl ReaderApp {
                                             });
                                             ui.add_space(4.0);
                                             // Content
-                                            ui.label(egui::RichText::new(&card.content).size(14.0));
+                                            ui.label(egui::RichText::new(card.content).size(14.0));
                                             ui.add_space(6.0);
                                             // Meta row: time + likes
                                             ui.horizontal(|ui| {
-                                                let time_str = format_timestamp(&card.timestamp);
+                                                let time_str = format_timestamp(card.timestamp);
                                                 ui.label(
                                                     egui::RichText::new(&time_str)
                                                         .size(11.0)

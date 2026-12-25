@@ -1,6 +1,7 @@
-use super::{book, entry, field, number, validate_position};
+use super::{book, entry, field, number};
 use reader_core::library::{
     BookConfig, Bookmark, CorrectionRecord, Highlight, HighlightColor, Library, Note,
+    ReaderLocation,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -18,7 +19,12 @@ pub fn dispatch(root: &str, v: &Value) -> Result<Value, String> {
             "bookmark" => {
                 let chapter = number(v, "chapter")?;
                 let block = number(v, "block")?;
-                validate_position(book(root, &e)?.as_ref(), chapter, block, 0)?;
+                ReaderLocation {
+                    chapter,
+                    block,
+                    char_offset: 0,
+                }
+                .validate(book(root, &e)?.as_ref())?;
                 if config
                     .bookmarks
                     .iter()
@@ -44,8 +50,18 @@ pub fn dispatch(root: &str, v: &Value) -> Result<Value, String> {
                     number(v, "end_offset")?,
                 );
                 let parsed = book(root, &e)?;
-                validate_position(&parsed, chapter, start_block, start_offset)?;
-                validate_position(&parsed, chapter, end_block, end_offset)?;
+                ReaderLocation {
+                    chapter,
+                    block: start_block,
+                    char_offset: start_offset,
+                }
+                .validate(&parsed)?;
+                ReaderLocation {
+                    chapter,
+                    block: end_block,
+                    char_offset: end_offset,
+                }
+                .validate(&parsed)?;
                 if (start_block, start_offset) >= (end_block, end_offset) {
                     return Err("Invalid highlight range".into());
                 }
@@ -85,19 +101,22 @@ pub fn dispatch(root: &str, v: &Value) -> Result<Value, String> {
                 let block = number(v, "block")?;
                 let offset = number(v, "char_offset")?;
                 let parsed = book(root, &e)?;
-                validate_position(&parsed, chapter, block, offset)?;
+                ReaderLocation {
+                    chapter,
+                    block,
+                    char_offset: offset,
+                }
+                .validate(&parsed)?;
                 let original = field(v, "original")?;
                 let corrected = field(v, "corrected")?;
-                let text = match &parsed.chapter(chapter)?.blocks[block] {
-                    reader_core::epub::ContentBlock::Paragraph { spans, .. }
-                    | reader_core::epub::ContentBlock::Heading { spans, .. } => {
-                        spans.iter().map(|s| s.text.as_str()).collect::<String>()
-                    }
-                    _ => String::new(),
-                };
+                let actual = parsed
+                    .chapter(chapter)?
+                    .blocks
+                    .get(block)
+                    .and_then(|b| b.text_runs().flat_map(str::chars).nth(offset));
                 if original.chars().count() != 1
                     || corrected.chars().count() != 1
-                    || text.chars().nth(offset).map(|c| c.to_string()).as_deref() != Some(original)
+                    || actual != original.chars().next()
                 {
                     return Err("Invalid correction".into());
                 }

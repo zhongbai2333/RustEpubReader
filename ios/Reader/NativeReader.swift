@@ -72,43 +72,28 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
     private var continuous: ReadingScrollViewport?
     private let backdrop = UIImageView()
     private let paperLeaves = NSHashTable<PaperController>.weakObjects()
-    private var scrollChapterStarts: [Int: CGFloat] = [:]
-    private var scrollBookStart: CGFloat?
-    private var scrollBookEnd: CGFloat?
-    private var scrollLoadedRange = 0..<0
+    private let paging = ReadingPageWindow()
+    private let scrolling = ReadingScrollWindow()
+    private var chapterLayouts: ReaderChapterLayouts {
+        ReaderChapterLayouts(book: book, options: options, nativeStyles: nativeStyles, annotations: annotations)
+    }
     private var scrollReset = false
     private var restoringScroll = false
     private var restoredScrollOffset: CGFloat?
-    private var scrollPages: [ReadingPage] = []
-    private let pagingCache = ReadingChapterCache<BookChapter, [ReadingPage]>()
-    private var pagingCacheOptions: ReaderOptions?
-    private var pagingTextRect = CGRect.zero
-    private var pagingLoadedRange = 0..<0
-    // Prepending an odd number of leaves must keep existing two-page pairs.
-    // A partial first spread is shown only when we reach the real book start.
-    private var pagingSpreadParity = 0
     var residentPagedChapters: [Int] { Array(Set(pages.map(\.chapter))).sorted() }
-    var pagingTypesetCount: Int { pagingCache.builds }
-    private let scrollCache = ReadingChapterCache<BookChapter, ScrollChapterLayout>()
-    private var scrollActive: [Int: ScrollChapterLayout] = [:]
-    private var scrollRowIndices: [Int] = []
-    private var scrollCenter = -1
-    private var scrollCacheOptions: ReaderOptions?
-    private var scrollTextRect = CGRect.zero
+    var pagingTypesetCount: Int { paging.builds }
     private var initialVisibilityPending: DispatchWorkItem?
     private var firstContentReported = false
     var viewportChanged: ((ReaderWindowViewport) -> Void)?
     private var reportedViewport = ReaderWindowViewport()
-    private var pendingScrollSave: DispatchWorkItem?
     private var pendingWarmup: DispatchWorkItem?
     private var lastSavedScrollAnchor: ReadingAnchor?
-    var residentScrollChapters: [Int] { scrollCache.chapters }
-    var scrollTypesetCount: Int { scrollCache.builds }
+    var residentScrollChapters: [Int] { scrolling.chapters }
+    var scrollTypesetCount: Int { scrolling.builds }
     var scrollAnchorViewportY: CGFloat { scrollAnchorPixelY() }
     var currentIndex = 0
     var lastSize: CGSize = .zero
     var layoutOptions: ReaderOptions?
-    var lastJumpID = 0
     var verticalInset: CGFloat = 80
     private var contentTopInset: CGFloat = 80
     private var horizontalInset: CGFloat = 0
@@ -126,9 +111,9 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
     var committed: ((ReadingAnchor) -> Void)?
     var navigated: ((ReadingAnchor, Int) -> Void)?
     var navigationAllowed: (Int) -> Bool = { _ in true }
-    private var queuedNavigation: (ReadingAnchor, Int)?
     private var speechHighlight: SpeechHighlight?
-    private var transitioning = false
+    private let transitions = ReaderTransitions()
+    var transitioning: Bool { transitions.active }
     init(book: PreviewBook, anchor: ReadingAnchor, options: ReaderOptions) {
         self.book = book; self.anchor = anchor; self.options = options
         super.init(nibName: nil, bundle: nil)
@@ -144,7 +129,7 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         updatePaperAppearance()
         NotificationCenter.default.addObserver(self, selector: #selector(flushScrollPosition), name: UIApplication.willResignActiveNotification, object: nil)
     }
-    deinit { initialVisibilityPending?.cancel(); pendingScrollSave?.cancel(); pendingWarmup?.cancel(); NotificationCenter.default.removeObserver(self) }
+    deinit { initialVisibilityPending?.cancel(); pendingWarmup?.cancel(); NotificationCenter.default.removeObserver(self) }
     override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); flushScrollPosition() }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -159,103 +144,86 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         applyQueuedNavigation()
     }
     func update(options: ReaderOptions, jump: ReadingAnchor?, jumpID: Int, annotations: ReaderAnnotations, revision: Int) {
-        if revision != annotationRevision { self.annotations = annotations; annotationRevision = revision; layoutOptions = nil; scrollCache.clear(); pagingCache.clear() }
+        if revision != annotationRevision { self.annotations = annotations; annotationRevision = revision; layoutOptions = nil; scrolling.invalidate(); paging.invalidate() }
         if self.options.readingMode == .scroll && options.readingMode != .scroll { flushScrollPosition(); pendingWarmup?.cancel() }
         let languageChanged=self.options.language != options.language
         self.options = options
         if isViewLoaded { updatePaperAppearance() }
-        if jumpID != lastJumpID, let jump {
-            lastJumpID = jumpID
-            queuedNavigation = (jump, jumpID)
+        if let jump {
+            transitions.enqueue(jump, id: jumpID)
             applyQueuedNavigation()
         }
         if isViewLoaded { rebuildIfNeeded(); if languageChanged {reportVisible()} }
     }
     private func applyQueuedNavigation() {
-        guard !transitioning, isViewLoaded, view.window != nil,
-              let (target, token) = queuedNavigation else { return }
-        queuedNavigation = nil
-        guard navigationAllowed(token), book.chapters.indices.contains(target.chapter) else { return }
+        guard isViewLoaded, view.window != nil, view.bounds.width > 100, view.bounds.height > 100,
+              let (target, token) = transitions.takeNext(),
+              navigationAllowed(token), book.chapters.indices.contains(target.chapter) else { return }
         let previous = anchor
         if previous == target { navigated?(target, token); return }
-        pendingScrollSave?.cancel(); pendingScrollSave = nil; pendingWarmup?.cancel()
+        pendingWarmup?.cancel()
         chapterLoadFailed = false
-        _ = chapterSource(target.chapter)
-        guard !chapterLoadFailed else { return }
-        let animated = options.readingMode != .none && !UIAccessibility.isReduceMotionEnabled
-        let forward = (target.chapter, target.block, target.charOffset) > (previous.chapter, previous.block, previous.charOffset)
         let finish: () -> Void = { [weak self] in
             guard let self else { return }
-            self.transitioning = false
-            self.anchor = target; self.lastSavedScrollAnchor = target
-            self.reportVisible(); self.navigated?(target, token)
+            self.transitions.end()
+            if self.navigationAllowed(token) {
+                self.anchor = target
+                self.lastSavedScrollAnchor = target
+                self.reportVisible()
+                self.navigated?(target, token)
+            }
+            self.rebuildIfNeeded()
             self.applyQueuedNavigation()
         }
-        if options.readingMode != .scroll, let pager, !pagingTextRect.isEmpty {
-            let oldPages = pages, oldRange = pagingLoadedRange, oldParity = pagingSpreadParity, oldIndex = currentIndex
+        if options.readingMode != .scroll, let pager, !paging.textRect.isEmpty {
+            guard let prepared = preparePages(around: target.chapter, in: paging.textRect) else { return }
+            let forward = (target.chapter, target.block, target.charOffset) > (previous.chapter, previous.block, previous.charOffset)
             anchor = target
-            let prepared = pagedChapters(in: pagingTextRect)
-            guard !chapterLoadFailed, !prepared.isEmpty else { anchor = previous; pages = oldPages; pagingLoadedRange = oldRange; pagingSpreadParity = oldParity; currentIndex = oldIndex; return }
-            pages = prepared; layoutOptions = options.textLayoutOptions
+            pages = prepared
+            layoutOptions = options.textLayoutOptions
             currentIndex = ReadingLayout.pageIndex(for: target, in: pages)
             if dual { currentIndex = spreadStart(for: currentIndex) }
-            let next = controllers(at: currentIndex)
-            transitioning = true
-            if options.readingMode == .cover, animated,
-               let source = pager.view.snapshotView(afterScreenUpdates: false) {
-                source.frame = pager.view.frame; source.isUserInteractionEnabled = false
-                view.addSubview(source)
-                pager.setViewControllers(next, direction: forward ? .forward : .reverse, animated: false)
-                if forward { view.insertSubview(source, belowSubview: pager.view); pager.view.transform = CGAffineTransform(translationX: pager.view.bounds.width, y: 0) }
-                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
-                    if forward { pager.view.transform = .identity }
-                    else { source.transform = CGAffineTransform(translationX: source.bounds.width, y: 0) }
-                } completion: { _ in source.removeFromSuperview(); pager.view.transform = .identity; finish() }
-            } else if options.readingMode == .slide && animated {
-                // Arbitrary locator jumps can replace/rebase the page collection or
-                // stay within one leaf. UIKit's scroll completion can be lost when
-                // these follow each other. Publish nonanimated, then fade the paper;
-                // interactive/ordinary spread turns still use the native scroll pager.
-                let previous = pager.view.snapshotView(afterScreenUpdates: false)
-                previous?.frame = pager.view.frame; previous?.isUserInteractionEnabled = false
-                if let previous { view.addSubview(previous) }
-                pager.setViewControllers(next, direction: forward ? .forward : .reverse, animated: false)
-                if let previous {
-                    UIView.animate(withDuration: 0.22, animations: { previous.alpha = 0 }) { _ in
-                        previous.removeFromSuperview(); finish()
-                    }
-                } else { finish() }
-            } else if options.readingMode.customTransition || !animated {
-                pager.setViewControllers(next, direction: forward ? .forward : .reverse, animated: false)
-                finish()
-            } else {
-                pager.setViewControllers(next, direction: forward ? .forward : .reverse, animated: true) { _ in finish() }
-            }
+            transitions.begin()
+            transitions.display(controllers(at: currentIndex), in: pager, container: view,
+                                mode: options.readingMode, forward: forward, operation: .jump) { _ in finish() }
         } else {
+            let animated = options.readingMode != .none && !UIAccessibility.isReduceMotionEnabled
             let source = animated ? view.snapshotView(afterScreenUpdates: false) : nil
-            anchor = target; lastSavedScrollAnchor = target; scrollReset = true; layoutOptions = nil
+            anchor = target
+            scrollReset = true
+            layoutOptions = nil
             rebuildIfNeeded()
-            guard !chapterLoadFailed else { anchor = previous; layoutOptions = nil; rebuildIfNeeded(); return }
-            guard let source else { finish(); return }
-            source.frame = view.bounds; source.isUserInteractionEnabled = false; view.addSubview(source)
-            transitioning = true
-            UIView.animate(withDuration: 0.22, animations: { source.alpha = 0 }) { _ in source.removeFromSuperview(); finish() }
+            guard !chapterLoadFailed else {
+                anchor = previous
+                layoutOptions = nil
+                rebuildIfNeeded()
+                return
+            }
+            source?.frame = view.bounds
+            transitions.begin()
+            transitions.crossfade(source, in: view, completion: finish)
         }
     }
+
     func updateSpeech(_ highlight: SpeechHighlight?, following: Bool) {
         speechHighlight = highlight
         if following, !transitioning, let highlight, !pages.isEmpty, let table = continuous {
             let previous = anchor
-            if scrollCenter != highlight.start.chapter { changeScrollWindow(around: highlight.start.chapter, target: highlight.start, pixelY: 24, table: table) }
+            if scrolling.center != highlight.start.chapter { changeScrollWindow(around: highlight.start.chapter, target: highlight.start, pixelY: 24, table: table) }
+            guard scrolling.center == highlight.start.chapter, !scrolling.pages.isEmpty else { return }
             let target = ReadingLayout.pageIndex(for: highlight.start, in: pages)
             if target != currentIndex || previous != highlight.start {
-                pendingScrollSave?.cancel(); pendingScrollSave = nil
                 restoreScroll(highlight.start, in: table); flushScrollPosition()
             }
         }
         if following, !transitioning, let highlight, !pages.isEmpty, pager != nil {
-            if !pagingLoadedRange.contains(highlight.start.chapter) {
+            if !paging.range.contains(highlight.start.chapter) {
+                let previous = anchor
                 anchor = highlight.start; layoutOptions = nil; rebuildIfNeeded()
+                guard paging.range.contains(highlight.start.chapter), !pages.isEmpty else {
+                    anchor = previous
+                    return
+                }
             }
             guard let pager else { return }
             var target = ReadingLayout.pageIndex(for: highlight.start, in: pages)
@@ -291,92 +259,40 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
             leaf.footerText = pageInfo(for: leaf.index)
         }
     }
-    private func chapterSource(_ chapter: Int) -> BookChapter {
-        let source: BookChapter
-        do { source = try book.chapter(at:chapter) }
-        catch {
-            chapterLoadFailed=true
-            let callback=failed; DispatchQueue.main.async {callback?(error)}
-            return BookChapter(title:book.chapters[chapter].title,blocks:[])
-        }
-        guard let styles = nativeStyles[chapter] else { return source }
-        return BookChapter(title: source.title, blocks: source.blocks.enumerated().map { index, block in
-            var value = block
-            let logical = block.core_block ?? index
-            value.native_style = styles.indices.contains(logical) ? styles[logical] : nil
-            return value
-        })
+    private func reportLayoutFailure(_ error: Error) {
+        chapterLoadFailed = true
+        let callback = failed
+        DispatchQueue.main.async { callback?(error) }
     }
-    private func layoutChapter(_ source: BookChapter, chapter: Int, in rect: CGRect) -> LaidOutChapter {
-        let content = BookTypesetter.chapters([source], options: options, rect: rect)[0]
-        let text = NSMutableAttributedString(attributedString: content.text)
-        for item in annotations.highlights where item.chapter == chapter {
-            let begin = content.utf16(for: item.start), end = content.utf16(for: item.end)
-            if end > begin && end <= text.length { text.addAttribute(NSAttributedString.Key("ReaderHighlight"), value: item.tint.withAlphaComponent(0.25), range: NSRange(location: begin, length: end-begin)) }
-        }
-        for item in annotations.corrections ?? [] where item.chapter == chapter && item.status == "accepted" {
-            let at = content.utf16(for: .init(chapter: chapter, block: item.block_idx, charOffset: item.char_offset))
-            if at < text.length && item.original.utf16.count == item.corrected.utf16.count && at+item.original.utf16.count <= text.length {
-                text.replaceCharacters(in: NSRange(location: at, length: item.original.utf16.count), with: item.corrected)
-                text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: NSRange(location: at, length: item.corrected.utf16.count))
-            }
-        }
-        return LaidOutChapter(text: text, coordinates: content.coordinates)
-    }
-    private func pagingLayout(_ chapter: Int) -> [ReadingPage] {
-        let source = chapterSource(chapter)
-        return pagingCache.value(chapter: chapter, source: source) {
-            ReadingLayout.paginate([layoutChapter(source, chapter: chapter, in: pagingTextRect)], in: pagingTextRect, chapterOffset: chapter)
+
+    private func preparePages(around chapter: Int, in rect: CGRect) -> [ReadingPage]? {
+        do {
+            let prepared = try paging.prepare(around: chapter, in: rect, using: chapterLayouts)
+            return prepared.isEmpty ? nil : prepared
+        } catch {
+            reportLayoutFailure(error)
+            return nil
         }
     }
-    private func pagedChapters(in rect: CGRect) -> [ReadingPage] {
-        var signature = options.textLayoutOptions; signature.nativeRevision = 0
-        if pagingCacheOptions != signature || pagingTextRect != rect {
-            pagingCache.clear(); pagingLoadedRange = 0..<0; pagingSpreadParity = 0
-        }
-        pagingCacheOptions = signature; pagingTextRect = rect
-        guard !book.chapters.isEmpty else { return [] }
-        let chapter = min(book.chapters.count-1, max(0, anchor.chapter))
-        if !pagingLoadedRange.contains(chapter) {
-            pagingLoadedRange = chapter..<(chapter+1); pagingSpreadParity = 0
-            pagingCache.retain(pagingLoadedRange)
-        }
-        var result = pagingLoadedRange.flatMap { pagingLayout($0) }
-        // A hidden/empty chapter must not hide readable content elsewhere.
-        while result.isEmpty && !chapterLoadFailed && pagingLoadedRange.upperBound < book.chapters.count {
-            let next = pagingLoadedRange.upperBound
-            result += pagingLayout(next); pagingLoadedRange = pagingLoadedRange.lowerBound..<(next+1)
-        }
-        while result.isEmpty && !chapterLoadFailed && pagingLoadedRange.lowerBound > 0 {
-            let previous = pagingLoadedRange.lowerBound-1
-            result = pagingLayout(previous)+result; pagingLoadedRange = previous..<pagingLoadedRange.upperBound
-        }
-        return result
-    }
+
     private func ensurePagingBefore(_ index: Int, count: Int) {
-        var available = index
-        while available < count && pagingLoadedRange.lowerBound > 0 {
-            let chapter = pagingLoadedRange.lowerBound-1
-            let prefix = pagingLayout(chapter)
-            guard !chapterLoadFailed else {return}
-            pagingLoadedRange = chapter..<pagingLoadedRange.upperBound
+        do {
+            let prefix = try paging.prepend(before: index, count: count, using: chapterLayouts)
+            guard !prefix.isEmpty else { return }
             pages.insert(contentsOf: prefix, at: 0)
-            currentIndex += prefix.count; available += prefix.count
-            pagingSpreadParity = (pagingSpreadParity + prefix.count) % 2
-            // UIPageViewController may already cache neighbouring controllers.
-            // Rebase all of them, not just the visible leaf, without resetting a pan.
+            currentIndex += prefix.count
+            // UIKit may also cache controllers outside the visible spread.
             for leaf in paperLeaves.allObjects { leaf.index += prefix.count }
-        }
+        } catch { reportLayoutFailure(error) }
     }
+
     private func ensurePagingThrough(_ index: Int) {
-        while index >= pages.count && pagingLoadedRange.upperBound < book.chapters.count {
-            let chapter = pagingLoadedRange.upperBound
-            let added = pagingLayout(chapter)
-            guard !chapterLoadFailed else {return}
-            pages += added
-            pagingLoadedRange = pagingLoadedRange.lowerBound..<(chapter+1)
-        }
+        do {
+            let suffix = try paging.append(through: index, existing: pages.count, using: chapterLayouts)
+            pages.append(contentsOf: suffix)
+        } catch { reportLayoutFailure(error) }
     }
+
     func pageInfo(for index: Int) -> String {
         guard pages.indices.contains(index) else { return "" }
         let chapter = pages[index].chapter
@@ -389,10 +305,10 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         let size = view.bounds.size
         guard size.width > 100 && size.height > 100 else { return }
         guard size != lastSize || layoutOptions != options.textLayoutOptions else { return }
-        if transitioning && size == lastSize { return }
+        if transitioning { return }
         if let viewport = continuous, (viewport.isDragging || viewport.isDecelerating),
            size == lastSize, layoutOptions?.nativeRevision != options.nativeRevision { return }
-        chapterLoadFailed=false
+        chapterLoadFailed = false
         let sizeChanged = size != lastSize
         lastSize = size; layoutOptions = options.textLayoutOptions
         view.backgroundColor = options.paper
@@ -413,12 +329,11 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         let textWidth = min(options.readingMode == .scroll ? options.fontSize * 34 : 620, leafWidth - options.pageMargin * 2)
         let textRect = CGRect(x: (leafWidth-textWidth)/2, y: verticalInset, width: textWidth, height: max(60, size.height-contentTopInset-verticalInset))
         if options.readingMode == .scroll {
-            var signature = options.textLayoutOptions; signature.nativeRevision = 0
-            let sameGeometry = scrollCacheOptions == signature && scrollTextRect == textRect
+            let sameGeometry = scrolling.configure(rect: textRect, using: chapterLayouts)
             let pixelY = sameGeometry && !scrollReset ? scrollAnchorPixelY() : 24
-            if !sameGeometry { scrollCache.clear(); scrollChapterStarts.removeAll(); scrollBookStart = nil; scrollBookEnd = nil }
             scrollReset = false
-            scrollCacheOptions = signature; scrollTextRect = textRect
+            guard prepareScrollWindow(around: anchor.chapter, target: anchor, viewport: scrollFrame.size) else { return }
+            restoringScroll = true
             if let old = pager {
                 old.dataSource = nil; old.delegate = nil; old.willMove(toParent: nil)
                 old.view.removeFromSuperview(); old.removeFromParent(); pager = nil
@@ -426,7 +341,7 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
             let table: ReadingScrollViewport
             if let existing = continuous { table = existing; table.frame = scrollFrame }
             else {
-                pages.removeAll(); scrollPages.removeAll(); scrollRowIndices.removeAll()
+                pages.removeAll()
                 table = ReadingScrollViewport(frame: scrollFrame)
                 table.delegate = self
                 table.contentInsetAdjustmentBehavior = .never
@@ -436,15 +351,15 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
                 tap.delegate = self; tap.cancelsTouchesInView = false; table.addGestureRecognizer(tap)
             }
             table.backgroundColor = options.backgroundImage == nil ? options.paper : .clear
-            changeScrollWindow(around: anchor.chapter, target: anchor, pixelY: pixelY, table: table)
+            displayScrollWindow(target: anchor, pixelY: pixelY, table: table)
             return
         }
-        scrollCache.clear(); scrollActive.removeAll(); scrollPages.removeAll(); scrollRowIndices.removeAll(); scrollCenter = -1; scrollChapterStarts.removeAll()
-        continuous?.delegate = nil; continuous?.removeFromSuperview(); continuous = nil
-        let preparedPages = pagedChapters(in: textRect)
-        guard !chapterLoadFailed else {return}
+        guard let preparedPages = preparePages(around: anchor.chapter, in: textRect) else { return }
+        continuous?.delegate = nil
+        continuous?.removeFromSuperview()
+        continuous = nil
+        scrolling.reset()
         pages = preparedPages
-        guard !pages.isEmpty else { return }
         currentIndex = ReadingLayout.pageIndex(for: anchor, in: pages)
         if dual { currentIndex = spreadStart(for: currentIndex) }
         if let old = pager {
@@ -487,16 +402,16 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         return leaf
     }
     private func spreadStart(for index: Int) -> Int {
-        max(0, index - (index + pagingSpreadParity) % 2)
+        paging.spreadStart(for: index)
     }
     private func controllers(at index: Int) -> [UIViewController] {
-        if dual && index == 0 && pagingSpreadParity == 1 {
+        if dual && index == 0 && paging.parity == 1 {
             return options.sliding ? [SpreadController(index: 0, leaves: [leaf(0)])] : [leaf(-1), leaf(0)]
         }
         if dual && options.sliding { return [SpreadController(index: index, leaves: [leaf(index), leaf(index + 1)])] }
         return dual ? [leaf(index), leaf(index + 1)] : [leaf(index)]
     }
-    private var leafCount: Int { dual ? pages.count + (pages.count + pagingSpreadParity) % 2 : pages.count }
+    private var leafCount: Int { dual ? pages.count + (pages.count + paging.parity) % 2 : pages.count }
     func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
         guard pageViewController === pager else { return nil }
         if let spread = viewController as? SpreadController {
@@ -505,7 +420,7 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         }
         guard let leaf = viewController as? PaperController else { return nil }
         ensurePagingBefore(leaf.index, count: 1)
-        return leaf.index > 0 || (dual && leaf.index == 0 && pagingSpreadParity == 1) ? self.leaf(leaf.index-1) : nil
+        return leaf.index > 0 || (dual && leaf.index == 0 && paging.parity == 1) ? self.leaf(leaf.index-1) : nil
     }
     func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
         guard pageViewController === pager else { return nil }
@@ -518,26 +433,47 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         ensurePagingThrough(leaf.index+1)
         return leaf.index+1 < leafCount ? self.leaf(leaf.index+1) : nil
     }
-    func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) { transitioning = true; turning?() }
-    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+    func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
         guard pageViewController === pager else { return }
-        transitioning = false
-        defer { applyQueuedNavigation() }
-        let indices = pageViewController.viewControllers?.compactMap { ($0 as? PaperController)?.index ?? ($0 as? SpreadController)?.index } ?? []
-        guard let next = ReadingLayout.completedAnchor(completed: completed, visible: indices, pages: pages) else { return }
-        anchor = next; currentIndex = indices.filter { pages.indices.contains($0) }.min() ?? currentIndex
-        committed?(next); reportVisible(); trimPagingWindow(); rebuildIfNeeded(); applyQueuedNavigation()
+        transitions.begin()
+        turning?()
     }
+
+    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool,
+                            previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+        finishTurn(in: pageViewController, completed: completed)
+    }
+
+    private func finishTurn(in controller: UIPageViewController, completed: Bool, announce: Bool = false) {
+        guard controller === pager else { return }
+        transitions.end()
+        defer {
+            rebuildIfNeeded()
+            applyQueuedNavigation()
+        }
+        let indices = controller.viewControllers?.compactMap {
+            ($0 as? PaperController)?.index ?? ($0 as? SpreadController)?.index
+        } ?? []
+        guard let next = ReadingLayout.completedAnchor(completed: completed, visible: indices, pages: pages),
+              let index = indices.filter({ pages.indices.contains($0) }).min() else { return }
+        currentIndex = index
+        anchor = next
+        committed?(next)
+        reportVisible()
+        trimPagingWindow()
+        if announce && UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .pageScrolled, argument: pageInfo(for: currentIndex))
+        }
+    }
+
     private func trimPagingWindow() {
-        guard options.readingMode != .scroll, pagingLoadedRange.count>7 else {return}
-        let range=max(0,anchor.chapter-2)..<min(book.chapters.count,anchor.chapter+3)
-        let removed=pages.prefix(while: {$0.chapter<range.lowerBound}).count
-        pagingSpreadParity=(pagingSpreadParity+removed)%2
-        pagingLoadedRange=range;pagingCache.retain(range);layoutOptions=nil
+        if options.readingMode != .scroll && paging.trim(around: anchor.chapter, pages: pages, chapterCount: book.chapters.count) {
+            layoutOptions = nil
+        }
     }
     private func reportVisible() {
         guard pages.indices.contains(currentIndex) else { return }
-        let count = dual && !(currentIndex == 0 && pagingSpreadParity == 1) ? 2 : 1
+        let count = dual && !(currentIndex == 0 && paging.parity == 1) ? 2 : 1
         let visibleEnd=min(pages.count,currentIndex+count)
         let firstPages=Array(pages[currentIndex..<visibleEnd])
         let imagesReady=firstPages.allSatisfy {BookTypesetter.prefetch($0)}
@@ -555,74 +491,35 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         let callback = visible
         DispatchQueue.main.async { callback?(current, label) }
     }
-    private func scrollPage(_ index: Int) -> ReadingPage { scrollPages[index] }
-    private func scrollLayout(_ chapter: Int) -> ScrollChapterLayout {
-        let source = chapterSource(chapter)
-        return scrollCache.value(chapter: chapter, source: source) {
-            let content = layoutChapter(source, chapter: chapter, in: scrollTextRect)
-            let chapterPages = ReadingLayout.paginate([content], in: scrollTextRect, chapterOffset: chapter)
-            return ScrollChapterLayout(chapterPages.enumerated().map { index, page in
-                ReadingLayout.continuousPage(page, topInset: index == 0 ? 24 : 0, bottomInset: index + 1 == chapterPages.count ? 24 : 0)
-            })
-        }
-    }
-    private func scrollMap(_ row: Int) -> ReadingLineMap {
-        scrollActive[scrollPages[row].chapter]!.map(scrollRowIndices[row])
-    }
     private func scrollAnchorPixelY() -> CGFloat {
-        guard let table = continuous, pages.indices.contains(currentIndex) else { return 24 }
-        return table.rectForRow(at: IndexPath(row: currentIndex, section: 0)).minY + scrollMap(currentIndex).verticalOffset(for: anchor) - table.contentOffset.y
+        guard let table = continuous, scrolling.pages.indices.contains(currentIndex) else { return 24 }
+        return table.rectForRow(at: IndexPath(row: currentIndex, section: 0)).minY + scrolling.map(currentIndex).verticalOffset(for: anchor) - table.contentOffset.y
     }
-    private func changeScrollWindow(around chapter: Int, target: ReadingAnchor, pixelY: CGFloat, table: ReadingScrollViewport) {
+    private func prepareScrollWindow(around chapter: Int, target: ReadingAnchor, viewport: CGSize) -> Bool {
         pendingWarmup?.cancel()
-        let count = book.chapters.count
-        guard count > 0 else { return }
-        scrollCenter = min(count - 1, max(0, chapter))
-        let center = scrollLayout(scrollCenter)
-        guard !chapterLoadFailed else {return}
-        if scrollChapterStarts[scrollCenter] == nil { scrollBookStart = nil; scrollBookEnd = nil }
-        let centerStart = scrollChapterStarts[scrollCenter] ?? 1_000_000
-        let localRow = ReadingLayout.pageIndex(for: target, in: center.pages)
-        let preceding = center.pages.prefix(localRow).reduce(CGFloat(0)) { $0 + ($1.surfaceHeight ?? 0) }
-        let localOffset = center.pages.isEmpty ? 0 : center.map(localRow).verticalOffset(for: target)
-        let targetY = centerStart + preceding + localOffset
-        // A chapter count cannot bound the visible window: several short chapters
-        // may fit on one screen. Fill both directions by viewport height instead.
-        var first = scrollCenter, last = scrollCenter
-        var start = centerStart, end = centerStart + center.height
-        var layouts: [Int: ScrollChapterLayout] = [scrollCenter: center]
-        while first > 0 && (first == scrollCenter || targetY - start < table.bounds.height * 1.5) {
-            first -= 1; let layout = scrollLayout(first); layouts[first] = layout; start -= layout.height
+        do {
+            try scrolling.rebuild(around: chapter, target: target, viewport: viewport, using: chapterLayouts)
+            return !scrolling.pages.isEmpty
+        } catch {
+            reportLayoutFailure(error)
+            return false
         }
-        while last + 1 < count && (last == scrollCenter || end - targetY < table.bounds.height * 2) {
-            last += 1; let layout = scrollLayout(last); layouts[last] = layout; end += layout.height
-        }
-        guard !chapterLoadFailed else {return}
-        scrollLoadedRange = first..<(last + 1)
-        scrollCache.retain(max(0, first - 1)..<min(count, last + 2))
-        scrollActive = layouts; scrollPages.removeAll(); scrollRowIndices.removeAll()
-        var frames: [CGRect] = []; var starts: [Int: CGFloat] = [:]; var y = start
-        for index in scrollLoadedRange {
-            let layout = layouts[index]!; starts[index] = y
-            for (row, page) in layout.pages.enumerated() {
-                frames.append(CGRect(x: 0, y: y, width: table.bounds.width, height: page.surfaceHeight!))
-                scrollPages.append(page); scrollRowIndices.append(row); y += page.surfaceHeight!
-            }
-        }
-        scrollChapterStarts = starts; pages = scrollPages
-        guard !pages.isEmpty else { return }
+    }
+
+    private func changeScrollWindow(around chapter: Int, target: ReadingAnchor, pixelY: CGFloat, table: ReadingScrollViewport) {
+        guard prepareScrollWindow(around: chapter, target: target, viewport: table.bounds.size) else { return }
+        displayScrollWindow(target: target, pixelY: pixelY, table: table)
+    }
+
+    private func displayScrollWindow(target: ReadingAnchor, pixelY: CGFloat, table: ReadingScrollViewport) {
         restoringScroll = true
-        // The outer scroll coordinates and overlapping paper views stay stable.
-        // No reloadData or offset rebasing occurs as a gesture crosses a chapter.
-        if first == 0 { scrollBookStart = start }
-        if last + 1 == count { scrollBookEnd = end }
-        // Keep discovered book limits even after those chapters leave the cache;
-        // changing the inset mid-pan would translate the finger's scroll origin.
-        table.contentInset.top = -(scrollBookStart ?? 0)
-        table.contentSize = CGSize(width: table.bounds.width, height: scrollBookEnd ?? (end + table.bounds.height * 8))
-        table.configure(pages: scrollPages, frames: frames) { [weak self] row, surface in
-            guard let self else { return }
-            surface.page = self.scrollPage(row); surface.cachedFrame = self.scrollMap(row).frame
+        pages = scrolling.pages
+        table.contentInset.top = scrolling.topInset
+        table.contentSize = CGSize(width: table.bounds.width, height: scrolling.contentHeight(viewport: table.bounds.height))
+        table.configure(pages: pages, frames: scrolling.frames) { [weak self] row, surface in
+            guard let self, self.scrolling.pages.indices.contains(row) else { return }
+            surface.page = self.scrolling.pages[row]
+            surface.cachedFrame = self.scrolling.map(row).frame
             surface.backgroundColor = self.options.backgroundImage == nil ? self.options.paper : .clear
             surface.isOpaque = self.options.backgroundImage == nil
             surface.selected = self.selected; surface.speechHighlight = self.speechHighlight
@@ -633,21 +530,20 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
     }
     private func scheduleWarmup() {
         pendingWarmup?.cancel()
-        let center = scrollCenter
+        let center = scrolling.center
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.options.readingMode == .scroll, self.scrollCenter == center,
+            guard let self, self.options.readingMode == .scroll, self.scrolling.center == center,
                   let table = self.continuous, !table.isDragging, !table.isDecelerating else { return }
-            for index in max(0, self.scrollLoadedRange.lowerBound - 1)..<min(self.book.chapters.count, self.scrollLoadedRange.upperBound + 1) {
-                _ = self.scrollLayout(index)
-            }
+            self.scrolling.warmNeighbors(using: self.chapterLayouts)
         }
         pendingWarmup = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
     private func restoreScroll(_ target: ReadingAnchor, in table: ReadingScrollViewport, pixelY: CGFloat = 24) {
+        guard !scrolling.pages.isEmpty else { return }
         restoringScroll = true
-        currentIndex = ReadingLayout.pageIndex(for: target, in: pages); anchor = target
+        currentIndex = ReadingLayout.pageIndex(for: target, in: scrolling.pages); anchor = target
         let row = table.rectForRow(at: IndexPath(row: currentIndex, section: 0))
-        let y = row.minY + scrollMap(currentIndex).verticalOffset(for: target) - pixelY
+        let y = row.minY + scrolling.map(currentIndex).verticalOffset(for: target) - pixelY
         let minY = -table.adjustedContentInset.top
         let maxY = max(minY, table.contentSize.height - table.bounds.height + table.adjustedContentInset.bottom)
         // Adjust the origin without starting a new scroll animation during a window shift.
@@ -665,37 +561,22 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
         restoredScrollOffset = nil
         guard !restoringScroll, let table = continuous, scrollView === table,
               let path = table.indexPathForRow(at: CGPoint(x: 1, y: max(0, table.contentOffset.y + 24))) else { return }
+        guard scrolling.pages.indices.contains(path.row) else { return }
         let row = table.rectForRow(at: path)
-        let next = scrollMap(path.row).anchor(at: max(0, table.contentOffset.y + 24 - row.minY))
-        let refill = scrollWindowNeedsRefill(table)
+        let next = scrolling.map(path.row).anchor(at: max(0, table.contentOffset.y + 24 - row.minY))
+        let refill = scrolling.needsRefill(bounds: table.bounds, chapterCount: book.chapters.count)
         guard next != anchor || refill else { return }
         if next != anchor {
             currentIndex = path.row; anchor = next
-            queueScrollSave(); reportVisible()
+            flushScrollPosition(); reportVisible()
         }
-        if next.chapter != scrollCenter || refill {
+        if next.chapter != scrolling.center || refill {
             let pixelY = scrollAnchorPixelY()
             changeScrollWindow(around: next.chapter, target: next, pixelY: pixelY, table: table)
         }
     }
-    private func scrollWindowNeedsRefill(_ viewport: ReadingScrollViewport) -> Bool {
-        guard !pages.isEmpty else { return false }
-        let first = viewport.rectForRow(at: IndexPath(row: 0, section: 0)).minY
-        let last = viewport.rectForRow(at: IndexPath(row: pages.count - 1, section: 0)).maxY
-        let margin = viewport.bounds.height * 0.75
-        // The bottom can pass a short bridge chapter while the top is still in
-        // the preceding long chapter. Extend by visible geometry, not just by
-        // a change in the chapter at the progress/anchor line.
-        return (scrollLoadedRange.upperBound < book.chapters.count && viewport.bounds.maxY + margin > last)
-            || (scrollLoadedRange.lowerBound > 0 && viewport.bounds.minY - margin < first)
-    }
-    private func queueScrollSave() {
-        // CoreStore serializes disk writes off the main thread. Capture each
-        // changed line now, so a delayed callback cannot overtake remote progress.
-        flushScrollPosition()
-    }
     @objc private func flushScrollPosition() {
-        pendingScrollSave?.cancel(); pendingScrollSave = nil
+        // CoreStore serializes disk writes. Capture each changed line before remote progress can overtake it.
         guard options.readingMode == .scroll, anchor != lastSavedScrollAnchor else { return }
         lastSavedScrollAnchor = anchor; committed?(anchor)
     }
@@ -726,46 +607,21 @@ final class NativeReadingController: UIViewController, UIPageViewControllerDataS
     }
     @discardableResult func turnSpread(forward: Bool) -> Bool {
         guard let pager, !transitioning else { return false }
+        chapterLoadFailed = false
         var step = dual ? 2 : 1
-        if forward && dual && currentIndex == 0 && pagingSpreadParity == 1 { step = 1 }
+        if forward && dual && currentIndex == 0 && paging.parity == 1 { step = 1 }
         if forward { ensurePagingThrough(currentIndex+step) }
         else { ensurePagingBefore(currentIndex, count: step) }
         guard !chapterLoadFailed else {return false}
         let next = forward ? currentIndex + step : max(0, currentIndex - step)
         guard next != currentIndex else { return false }
         guard pages.indices.contains(next) else { return false }
-        transitioning = true; turning?()
-        let finish: (Bool) -> Void = { [weak self, weak pager] completed in
-            guard let self, pager === self.pager else { return }
-            self.transitioning = false
-            guard completed else { return }
-            let indices = pager?.viewControllers?.compactMap { ($0 as? PaperController)?.index ?? ($0 as? SpreadController)?.index } ?? []
-            guard let shown = indices.filter({ self.pages.indices.contains($0) }).min() else { return }
-            self.currentIndex = shown; self.anchor = self.pages[shown].anchor
-            self.committed?(self.anchor); self.reportVisible(); self.trimPagingWindow(); self.rebuildIfNeeded(); self.applyQueuedNavigation()
-            if UIAccessibility.isVoiceOverRunning {UIAccessibility.post(notification:.pageScrolled,argument:self.pageInfo(for:self.currentIndex))}
-        }
-        if options.readingMode == .cover && !UIAccessibility.isReduceMotionEnabled,
-           let previous = pager.view.snapshotView(afterScreenUpdates: false) {
-            previous.frame = pager.view.frame
-            view.addSubview(previous)
-            pager.setViewControllers(controllers(at: next), direction: forward ? .forward : .reverse, animated: false)
-            pager.view.layoutIfNeeded()
-            if forward { view.insertSubview(previous, belowSubview: pager.view); pager.view.transform = CGAffineTransform(translationX: pager.view.bounds.width, y: 0) }
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
-                if forward { pager.view.transform = .identity }
-                else { previous.transform = CGAffineTransform(translationX: previous.bounds.width, y: 0) }
-            } completion: { _ in
-                previous.removeFromSuperview(); pager.view.transform = .identity; finish(true)
-            }
-        } else if options.readingMode.customTransition {
-            // A just-rebuilt pager may not have a snapshot yet. Do not wait for
-            // UIKit's scroll completion for our own nonanimated fallback.
-            pager.setViewControllers(controllers(at: next), direction: forward ? .forward : .reverse, animated: false)
-            finish(true)
-        } else {
-            pager.setViewControllers(controllers(at: next), direction: forward ? .forward : .reverse,
-                                     animated: !UIAccessibility.isReduceMotionEnabled, completion: finish)
+        transitions.begin()
+        turning?()
+        transitions.display(controllers(at: next), in: pager, container: view,
+                            mode: options.readingMode, forward: forward, operation: .turn) { [weak self, weak pager] completed in
+            guard let self, let pager else { return }
+            self.finishTurn(in: pager, completed: completed, announce: true)
         }
         return true
     }
@@ -1038,17 +894,6 @@ extension PaperSurface {
         let x = CTLineGetOffsetForStringIndex(line, range.location, nil), end = CTLineGetOffsetForStringIndex(line, NSMaxRange(range), nil)
         var ascent: CGFloat = 0, descent: CGFloat = 0; _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
         context.setFillColor(color.cgColor); context.fill(CGRect(x:origin.x+x,y:origin.y-descent,width:max(0,end-x),height:ascent+descent))
-    }
-}
-
-private final class ScrollChapterLayout {
-    let pages: [ReadingPage]
-    var height: CGFloat { pages.reduce(0) { $0 + ($1.surfaceHeight ?? 0) } }
-    private var maps: [Int: ReadingLineMap] = [:]
-    init(_ pages: [ReadingPage]) { self.pages = pages }
-    func map(_ row: Int) -> ReadingLineMap {
-        if let value = maps[row] { return value }
-        let value = ReadingLineMap(pages[row]); maps[row] = value; return value
     }
 }
 

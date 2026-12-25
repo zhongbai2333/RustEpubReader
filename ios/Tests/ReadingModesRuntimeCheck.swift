@@ -55,6 +55,9 @@ enum ReadingModesRuntimeCheck {
                 if reducedMotion || CommandLine.arguments.contains("--verify-navigation") {
                     if reducedMotion && !UIAccessibility.isReduceMotionEnabled {throw CoreFailure(message:"System Reduce Motion is not enabled")}
                     report = try await verifyNavigation(scene: scene, book: book, requireReducedMotion:reducedMotion)
+                    try verifyReadingChrome()
+                    report["reading_chrome"] = true
+                    report["native_style_cache"] = try await verifyNativeStyles()
                     report["system_reduce_motion"] = UIAccessibility.isReduceMotionEnabled
                     report["passed"] = true
                     let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
@@ -355,6 +358,147 @@ enum ReadingModesRuntimeCheck {
         return ["cases": results]
     }
 
+    @MainActor private static func verifyReadingChrome() throws {
+        var chrome = ReadingChrome()
+        guard chrome.showsTools(selecting: false), !chrome.showsTitle(selecting: true) else {
+            throw CoreFailure(message: "Unexpected selection chrome")
+        }
+        chrome.menuOpen = true
+        chrome.open(.speech)
+        guard !chrome.menuOpen, !chrome.showsTools(selecting: false), chrome.showsTitle(selecting: false) else {
+            throw CoreFailure(message: "Collapsed speech controls obscured the title")
+        }
+        chrome.open(.toc)
+        guard chrome.detent == .large, !chrome.showsTitle(selecting: false) else {
+            throw CoreFailure(message: "Contents did not expand")
+        }
+        func canRead(prepared: Bool = true, visible: Bool = true, active: Bool = true, overlay: Bool = false) -> Bool {
+            chrome.canRead(prepared: prepared, visible: visible, active: active, overlay: overlay)
+        }
+        guard !canRead() else { throw CoreFailure(message: "Counted time behind contents") }
+        chrome.panel = nil
+        chrome.menuOpen = true
+        guard !canRead() else { throw CoreFailure(message: "Counted time in the quick menu") }
+        chrome.menuOpen = false
+        chrome.tools = false
+        guard canRead(), !canRead(overlay: true), !canRead(active: false),
+              !canRead(prepared: false), !canRead(visible: false) else {
+            throw CoreFailure(message: "Immersive reading did not track page visibility")
+        }
+    }
+
+    @MainActor private static func verifyNativeStyles() async throws -> Bool {
+        typealias Cache = ReaderNativeStyles
+        var calls: [Int] = []
+        var nodes: [Int] = []
+        let cache = Cache(count: 10) { index, _, events in
+            calls.append(index)
+            nodes = events
+            if index == 8 { withUnsafeCurrentTask { $0?.cancel() } }
+            if index == 9 { throw CoreFailure(message: "Missing chapter") }
+            return []
+        }
+        func request(_ prepared: Bool = true, scripts: Bool = true, css: String = "mixed") -> Cache.Request {
+            Cache.Request(chapter: 3, policy: .init(css: css, scripts: scripts),
+                          prepared: prepared, eventRevision: cache.eventRevision)
+        }
+        func check(_ condition: Bool, _ reason: String) throws {
+            guard condition else { throw CoreFailure(message: "Native styles: " + reason) }
+        }
+        await cache.refresh(request(false)) { nil }
+        try check(calls == [3], "neighbours delayed the first page")
+        try await cache.prepare(7)
+        await cache.refresh(request()) { 7 }
+        try check(Set(cache.styles.keys) == [1,2,3,4,5,7], "navigation target evicted")
+        await cache.refresh(request()) { nil }
+        try check(calls.count == 6 && cache.styles.count == 5, "repeated work or unbounded cache")
+        for node in 0...128 { cache.record(chapter: 3, node: node) }
+        await cache.refresh(request()) { nil }
+        try check(calls.count == 7 && nodes == Array(0..<128), "script input or invalidation scope")
+        await cache.refresh(request(false, css: "publisher")) { nil }
+        try check(cache.styles.count == 1 && nodes.count == 128, "CSS policy lost script state")
+        await cache.refresh(request(false, scripts: false)) { nil }
+        cache.record(chapter: 3, node: 9)
+        await cache.refresh(request(false)) { nil }
+        try check(nodes.isEmpty, "disabled scripts leaked events")
+        let cancelled = Task { try await cache.prepare(8) }
+        do { try await cancelled.value } catch is CancellationError {}
+        try check(cache.styles[8] == nil, "cancelled load published")
+        do { try await cache.prepare(9) } catch is CoreFailure {
+            try check(!cache.isReady(9), "failed chapter cached")
+            return true
+        }
+        throw CoreFailure(message: "Missing navigation target treated as loaded")
+    }
+
+    @MainActor private static func verifyNavigationOwnership(host: UIViewController, book: PreviewBook) throws {
+        let origin = ReadingReturnPoint(anchor: .init(chapter: 19, block: 3, charOffset: 37), chapterTitle: "19", pageLabel: "1")
+        let first = ReadingAnchor(chapter: 20)
+        let latest = ReadingAnchor(chapter: 21, block: 3, charOffset: 3)
+        let navigation = ReadingNavigation(history: ReadingJumpHistory())
+        guard let stale = navigation.begin(to: first, from: origin, remote: false, returning: false),
+              let remote = navigation.begin(to: latest, from: origin, remote: true, returning: false) else {
+            throw CoreFailure(message: "Remote offer did not replace the pending jump")
+        }
+        navigation.present(stale)
+        guard navigation.ready == nil else { throw CoreFailure(message: "A stale preparation replaced the active request") }
+        navigation.present(remote)
+        guard navigation.complete(first, id: stale.id, reduceMotion: true) == nil,
+              navigation.complete(latest, id: remote.id, reduceMotion: true)?.remote == true,
+              navigation.complete(latest, id: remote.id, reduceMotion: true) == nil,
+              navigation.history.points == [origin] else {
+            throw CoreFailure(message: "Stale or duplicate completion changed jump history")
+        }
+        let current = ReadingReturnPoint(anchor: latest, chapterTitle: "21", pageLabel: "1")
+        guard let back = navigation.begin(to: origin.anchor, from: current, remote: false, returning: true) else {
+            throw CoreFailure(message: "Cannot start return")
+        }
+        navigation.present(back)
+        navigation.cancel()
+        guard navigation.complete(origin.anchor, id: back.id, reduceMotion: true) == nil,
+              navigation.history.previous == origin else { throw CoreFailure(message: "Cancelled return consumed history") }
+        guard let superseded = navigation.begin(to: first, from: current, remote: true, returning: false) else {
+            throw CoreFailure(message: "Could not prepare remote jump")
+        }
+        navigation.present(superseded)
+        guard let restore = navigation.begin(to: latest, from: current, remote: true, returning: false),
+              !navigation.allows(superseded.id) else {
+            throw CoreFailure(message: "A delayed remote page can replace the current location")
+        }
+        navigation.present(restore)
+        guard navigation.complete(latest, id: restore.id, reduceMotion: true) != nil,
+              navigation.history.points == [origin] else {
+            throw CoreFailure(message: "Returning to the visible page added history")
+        }
+        _ = navigation.begin(to: origin.anchor, from: origin, remote: false, returning: true)
+        guard navigation.history.previous == nil else { throw CoreFailure(message: "Return stuck on current page") }
+        navigation.close()
+
+        let options = ReaderOptions(fontSize: 18, lineHeight: 1.65, fontName: "Helvetica", theme: "light",
+                                    sliding: true, cjkFontName: "PingFangSC-Regular", readingMode: .none)
+        let reader = NativeReadingController(book: book, anchor: origin.anchor, options: options)
+        host.addChild(reader)
+        host.view.addSubview(reader.view)
+        reader.didMove(toParent: host)
+        reader.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        reader.view.layoutIfNeeded()
+        defer { reader.willMove(toParent: nil); reader.view.removeFromSuperview(); reader.removeFromParent() }
+        guard let pager = reader.pager else { throw CoreFailure(message: "Missing pager") }
+        var tokens: [Int] = []
+        var localEdits = 0
+        reader.navigated = { _, token in tokens.append(token) }
+        reader.committed = { _ in localEdits += 1 }
+        reader.pageViewController(pager, willTransitionTo: [])
+        reader.update(options: options, jump: first, jumpID: 1, annotations: .empty, revision: 0)
+        reader.update(options: options, jump: latest, jumpID: 2, annotations: .empty, revision: 0)
+        guard tokens.isEmpty else { throw CoreFailure(message: "Jump interrupted an active gesture") }
+        reader.pageViewController(pager, didFinishAnimating: true, previousViewControllers: [], transitionCompleted: false)
+        reader.update(options: options, jump: latest, jumpID: 2, annotations: .empty, revision: 0)
+        guard tokens == [2], reader.anchor == latest, !reader.transitioning, localEdits == 0 else {
+            throw CoreFailure(message: "Cancelled gesture lost or duplicated the queued destination")
+        }
+    }
+
     @MainActor private static func verifyNavigation(scene: UIWindowScene, book: PreviewBook, requireReducedMotion:Bool=false) async throws -> [String: Any] {
         func require(_ value: Bool, _ message: String) throws { if !value { throw CoreFailure(message: message) } }
         try await verifyQuickMenuTeardown(scene: scene)
@@ -405,7 +549,7 @@ enum ReadingModesRuntimeCheck {
                     try await Task.sleep(for: .milliseconds(20))
                 }
                 try require(completed == index + 1 && reader.anchor == target,
-                    "Navigation completion lost exact anchor in \(mode.rawValue); request=\(index+1), completed=\(completed), actual=\(position(reader.anchor)), target=\(position(target)), leaf=\(reader.currentIndex), size=\(reader.lastSize), transitioning=\(Mirror(reflecting:reader).children.first(where:{$0.label == "transitioning"})?.value ?? false), trace=\(trace)")
+                    "Navigation completion lost exact anchor in \(mode.rawValue); request=\(index+1), completed=\(completed), actual=\(position(reader.anchor)), target=\(position(target)), leaf=\(reader.currentIndex), size=\(reader.lastSize), transitioning=\(reader.transitioning), trace=\(trace)")
                 try require(reader.pages[reader.currentIndex].chapter == target.chapter, "Rendered page and saved chapter differ")
             }
             try require(history.pop()?.anchor == origin && history.previous == nil, "Return did not consume history")
@@ -415,13 +559,19 @@ enum ReadingModesRuntimeCheck {
             cases.append(["mode": mode.rawValue, "cross_chapter": true, "same_chapter_offset": true, "precise_return": true, "reflow": true])
             reader.willMove(toParent: nil); reader.view.removeFromSuperview(); reader.removeFromParent()
         }
+        try verifyNavigationOwnership(host: host, book: book)
         let queuedSlideJumps = try await verifyChainedSlideNavigation(host:host,book:book)
         // Render the actual production reading workspace with a persisted return point.
         let library = PreviewLibrary()
         let entry: LibraryEntry = try library.client.call("import", ["path": book.entry.path])
         await library.reload()
         guard let preview = await library.open(entry) else { throw CoreFailure(message: "Cannot open preview") }
+        for offset in 0..<500 {
+            library.save(.init(chapter: remote.chapter, block: remote.block, charOffset: offset % 30), for: preview)
+        }
         library.save(remote, for: preview); await library.flush()
+        await library.reload()
+        try require(library.books.first(where: { $0.id == preview.id })?.anchor == remote, "Progress burst lost its last position")
         var history = ReadingJumpHistory()
         history.record(.init(anchor: origin, chapterTitle: book.chapters[origin.chapter].title, pageLabel: L("reader.page_info", 3, 9)), target: remote)
         library.saveJumpHistory(history, for: preview.id)
@@ -435,12 +585,19 @@ enum ReadingModesRuntimeCheck {
         let synced = ReadingAnchor(chapter: 25, block: 3, charOffset: 8)
         // Seed the position that the sync layer has accepted before delivering its UI offer.
         let _: LibraryEntry = try library.client.call("save", ["id": preview.id, "chapter": synced.chapter, "block": synced.block, "char_offset": synced.charOffset])
-        library.offer = CloudProgress(book_hash: String(repeating: "a", count: 64), chapter: synced.chapter, block: synced.block, char_offset: synced.charOffset, chapter_title: book.chapters[synced.chapter].title, timestamp: UInt64(Date().timeIntervalSince1970))
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "uploaded": 0, "downloaded": 0, "skipped": 0,
+            "offer": ["path": "previous.epub", "chapter": 1, "block": 0, "char_offset": 0]
+        ])
+        let stale = try JSONDecoder().decode(SyncSummary.self, from: payload)
+        await library.receive(stale)
+        try require(library.offer == nil, "Another book received the previous reader's location")
+        library.offer = CloudProgress(path: preview.entry.path, chapter: synced.chapter, block: synced.block, char_offset: synced.charOffset)
         for _ in 0..<150 {
-            if library.anchors[preview.id] == synced { break }
+            if library.offer == nil && library.jumpHistory(for: preview.id).previous?.anchor == remote { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        try require(library.anchors[preview.id] == synced, "Workspace did not automatically apply remote offer")
+        try require(library.anchors[preview.id] == synced && library.jumpHistory(for: preview.id).previous?.anchor == remote, "Workspace did not automatically apply remote offer")
         try require(library.progressRevision == revision, "Accepting a remote offer created a local revision")
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         @MainActor func snapshot(_ name: String) throws {
@@ -454,12 +611,12 @@ enum ReadingModesRuntimeCheck {
         // Wait for both the disclosure and the system glass transition to settle.
         try await Task.sleep(for: .milliseconds(4000))
         try snapshot("navigation-reader.png")
-        return ["cases": cases, "quick_menu_teardown":true, "reduced_motion_geometry_checks":motionChecks, "queued_slide_jumps":queuedSlideJumps, "persistent_history": true, "automatic_remote_offer": true, "no_local_echo": true, "preview_id": preview.id, "preview_anchor": [25, 3, 8]]
+        return ["cases": cases, "navigation_ownership": true, "quick_menu_teardown":true, "reduced_motion_geometry_checks":motionChecks, "queued_slide_jumps":queuedSlideJumps, "persistent_history": true, "automatic_remote_offer": true, "no_local_echo": true, "preview_id": preview.id, "preview_anchor": [25, 3, 8]]
     }
 
     @MainActor private static func verifyQuickMenuTeardown(scene: UIWindowScene) async throws {
         var visibilityChanges = [Bool]()
-        let menu = ReadingToolsMenu(tint:.black, contents:{}, settings:{}, speech:{}, annotations:{}, correction:{}, search:{}, statistics:{}, night:false, dayNight:{}, visibility:{visibilityChanges.append($0)})
+        let menu = ReadingToolsMenu(tint:.black, contents:{}, settings:{}, speech:{}, floating:{}, annotations:{}, correction:{}, search:{}, statistics:{}, night:false, dayNight:{}, visibility:{visibilityChanges.append($0)})
         let window = UIWindow(windowScene:scene)
         window.rootViewController = UIHostingController(rootView:menu.frame(width:44,height:44))
         window.makeKeyAndVisible()
@@ -553,12 +710,52 @@ enum ReadingModesRuntimeCheck {
         let chapterPages=reader.pages.enumerated().filter {$0.element.chapter == chapter}
         return L("reader.page_info", chapterPages.firstIndex(where: {$0.offset == leaf.index})!+1, chapterPages.count)
     }
+    @MainActor private static func verifyChapterWindows(book: PreviewBook) throws {
+        let options = ReaderOptions(fontSize: 18, lineHeight: 1.65, fontName: "Helvetica", theme: "light",
+                                    sliding: false, cjkFontName: "PingFangSC-Regular", readingMode: .curl)
+        let rect = CGRect(x: 0, y: 0, width: 360, height: 680)
+        let layouts = ReaderChapterLayouts(book: book, options: options, nativeStyles: [:], annotations: .empty)
+        let paging = ReadingPageWindow()
+        let original = try paging.prepare(around: 1600, in: rect, using: layouts)
+        let prefix = try paging.prepend(before: 0, count: 1, using: layouts)
+        guard original.count == 1, prefix.count == 1, paging.parity == 1, paging.spreadStart(for: 1) == 1 else {
+            throw CoreFailure(message: "Prepending one page shifted the visible spread")
+        }
+        // Simulate an unavailable chapter without relying on a network or malformed EPUB.
+        let unavailable = PreviewBook(entry: book.entry, chapters: [], toc: [], cover: nil)
+        let missing = ReaderChapterLayouts(book: unavailable, options: options, nativeStyles: [:], annotations: .empty)
+        let builds = paging.builds
+        let failed = try? paging.prepend(before: 0, count: 1, using: missing)
+        guard failed == nil, paging.range == 1599..<1601, paging.parity == 1 else {
+            throw CoreFailure(message: "Failed chapter read changed the active spread")
+        }
+        _ = try paging.prepare(around: 1600, in: rect, using: layouts)
+        guard paging.builds == builds else { throw CoreFailure(message: "Retained spread was typeset again") }
+        let recovered = try paging.prepend(before: 0, count: 1, using: layouts)
+        guard recovered.first?.chapter == 1598, paging.parity == 0 else {
+            throw CoreFailure(message: "Retry skipped a chapter after a failed read")
+        }
+
+        let scrolling = ReadingScrollWindow()
+        _ = scrolling.configure(rect: rect, using: layouts)
+        let anchor = ReadingAnchor(chapter: 1600)
+        try scrolling.rebuild(around: anchor.chapter, target: anchor, viewport: rect.size, using: layouts)
+        let frames = scrolling.frames
+        scrolling.warmNeighbors(using: layouts)
+        let warmed = scrolling.builds
+        try scrolling.rebuild(around: anchor.chapter, target: anchor, viewport: rect.size, using: layouts)
+        scrolling.warmNeighbors(using: layouts)
+        guard !frames.isEmpty, frames == scrolling.frames, frames.count == scrolling.pages.count,
+              scrolling.builds == warmed else { throw CoreFailure(message: "Scroll window lost its layout or cache") }
+    }
+
     @MainActor private static func verifyLazyPaging(scene: UIWindowScene, entry: LibraryEntry) async throws -> [[String: Any]] {
         func require(_ value: Bool, _ message: String) throws { if !value { throw CoreFailure(message: message) } }
         let block = BookBlock(type: "Paragraph", core_block: 0, core_char_offset: 0, level: nil,
             spans: [BookSpan(text: "短章测试。Native paging retains every chapter.", style: "Normal", link_url: nil)], data: nil, alt: nil)
         let chapter = BookChapter(title: "Paging chapter", blocks: [block])
         let book = PreviewBook(entry: entry, chapters: Array(repeating: chapter, count: 3200), toc: [], cover: nil)
+        try verifyChapterWindows(book: book)
         let host = UIViewController(), window = UIWindow(windowScene: scene)
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { window.isHidden = true }
@@ -770,6 +967,12 @@ enum ReadingModesRuntimeCheck {
         let crossing = ReaderBookSearch.find("ABC inline", in: book)
         try require(crossing.hits.count == 1 && crossing.hits[0].offset == expected && crossing.hits[0].block == 0, "Search lost inline-image fragment coordinates")
         try require(ReaderBookSearch.find("é", in: book).hits.first?.offset == 2 && ReaderBookSearch.find("😀", in: book).hits.first?.offset == 0, "Canonical Unicode/emoji match failed")
+        let later = ReaderBookSearch.find("end", in: book)
+        try require(later.hits.first?.offset == first.unicodeScalars.count + 8, "Second fragment lost its scalar origin")
+        let split = BookChapter(title: "Split", blocks: [block("开篇", core: 3), block("😀甲甲", core: 3, offset: 12)])
+        let splitBook = PreviewBook(entry: entry, chapters: [split], toc: [], cover: nil)
+        let repeated = ReaderBookSearch.find("甲", in: splitBook)
+        try require(repeated.hits.map(\.offset) == [13, 14], "Repeated matches lost their source offsets")
         let bounded = ReaderBookSearch.find("abc", in: book, limit: 1)
         try require(bounded.hits.count == 1 && bounded.hasMore && ReaderBookSearch.find(" ", in: book).hits.isEmpty && ReaderBookSearch.find("missing", in: book).hits.isEmpty, "Search limits or empty states failed")
         return ["all_chapters": true, "case_insensitive": true, "scalar_offsets": true, "inline_image_fragments": true, "combining_accents_and_emoji": true, "bounded_results": true]

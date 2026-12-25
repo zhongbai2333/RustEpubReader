@@ -1,11 +1,6 @@
 [
   {
     "path": "ios/Reader/ReadingTools.swift",
-    "text": "中文",
-    "reason": "Language self-name remains native in both languages."
-  },
-  {
-    "path": "ios/Reader/ReadingTools.swift",
     "text": "春江潮水连海平，海上明月共潮生。",
     "reason": "Font glyph/sample text intentionally demonstrates Chinese support."
   },
@@ -575,96 +570,6 @@
     "reason": "Emergency text used only if bundled catalogs cannot be loaded."
   },
   {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " | 赞：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " | 赞:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " ｜ 赞：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " ｜ 赞:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "|赞：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "|赞:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "｜赞：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "｜赞:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " | 时间：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " | 时间:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " ｜ 时间：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": " ｜ 时间:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "|时间：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "|时间:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "｜时间：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "｜时间:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "作者：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReviewPanel.kt",
-    "text": "作者:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
     "path": "android/app/src/main/java/com/epub/reader/ui/reader/ReaderSettingsSheet.kt",
     "text": "Aa 01 中文",
     "reason": "Font glyph/sample text intentionally demonstrates Chinese support."
@@ -938,36 +843,6 @@
     "path": "desktop/src/app.rs",
     "text": "思源宋体 CN",
     "reason": "Font family identifiers and proper names; must preserve stored font selection identity."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "赞：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "赞:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "时间：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "时间:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "作者：",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
-  },
-  {
-    "path": "desktop/src/ui/review_panel.rs",
-    "text": "作者:",
-    "reason": "Incoming content or protocol classifier; display copy uses catalog keys."
   },
   {
     "path": "ios/Reader/ReaderI18n.swift",

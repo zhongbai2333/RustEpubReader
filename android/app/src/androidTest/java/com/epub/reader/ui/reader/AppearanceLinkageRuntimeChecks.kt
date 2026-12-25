@@ -42,19 +42,19 @@ object AppearanceLinkageRuntimeChecks {
             lateinit var vm:ReaderViewModel
             val fixture=File(context.filesDir,"linkage.epub")
             test.context.assets.open("original-layout.epub").use {input->fixture.outputStream().use{input.copyTo(it)}}
-            test.runOnMainSync {vm=ViewModelProvider(activity)[ReaderViewModel::class.java];vm.updateLanguage("zh_cn");vm.updateReadingAppearance(ReadingAppearance());vm.updateAppearanceLinkage(AppearanceLinkage());vm.openFromPath(fixture.path)}
+            test.runOnMainSync {vm=ViewModelProvider(activity)[ReaderViewModel::class.java];vm.settings.updateLanguage("zh_cn");vm.settings.updateReadingAppearance(ReadingAppearance());vm.settings.updateAppearanceLinkage(AppearanceLinkage());vm.openFromPath(fixture.path)}
             await("Reader did not open"){vm.currentBook!=null && !vm.isLoading}
-            await("Set emulator system appearance dark before this check"){vm.systemAppearanceDark && vm.isDarkMode && vm.readingDark}
+            await("Set emulator system appearance dark before this check"){vm.settings.systemAppearanceDark && vm.settings.isDarkMode && vm.settings.readingDark}
             Thread.sleep(1000)
             val anchor=vm.currentChapter to vm.currentBlock
-            val size=vm.fontSize
-            test.runOnMainSync {vm.toggleReaderDayNight(true)}
-            await("Linked shortcut did not affect app and reader"){!vm.isDarkMode && !vm.readingDark && !vm.appearanceLinkage.appLinked && vm.appearanceLinkage.readingLinked}
+            val size=vm.settings.layout.fontSize
+            test.runOnMainSync {vm.settings.toggleReaderDayNight()}
+            await("Linked shortcut did not affect app and reader"){!vm.settings.isDarkMode && !vm.settings.readingDark && !vm.settings.appearanceLinkage.appLinked && vm.settings.appearanceLinkage.readingLinked}
             test.runOnMainSync {vm.closeBook()}
             await("Reader did not close"){vm.currentBook==null}
-            check(!vm.isDarkMode && vm.systemAppearanceDark)
+            check(!vm.settings.isDarkMode && vm.settings.systemAppearanceDark)
             screenshot("library-after-shortcut")
-            test.runOnMainSync {vm.openFromPath(fixture.path);vm.updateAppearanceLinkage(AppearanceLinkage())}
+            test.runOnMainSync {vm.openFromPath(fixture.path);vm.settings.updateAppearanceLinkage(AppearanceLinkage())}
             await("Reader reopen"){vm.currentBook!=null && !vm.isLoading}
             Thread.sleep(800)
             val metrics=context.resources.displayMetrics;val now=android.os.SystemClock.uptimeMillis()
@@ -65,23 +65,23 @@ object AppearanceLinkageRuntimeChecks {
             click(I18n.t("reader.menu"));click(I18n.t("settings.appearance_title"))
             screenshot("linked-system")
             click(I18n.t("appearance.link_unlink_reading"))
-            check(!vm.appearanceLinkage.readingLinked && vm.readingDark)
+            check(!vm.settings.appearanceLinkage.readingLinked && vm.settings.readingDark)
             screenshot("after-unlink")
             click(I18n.t("appearance.mode_light"))
-            await("Independent reading did not apply"){vm.isDarkMode && !vm.readingDark}
+            await("Independent reading did not apply"){vm.settings.isDarkMode && !vm.settings.readingDark}
             screenshot("independent-light")
             click(I18n.t("appearance.mode_automatic"))
-            await("Automatic mode action did not apply"){vm.appearanceLinkage.readingMode==ReadingDisplayMode.automatic}
+            await("Automatic mode action did not apply"){vm.settings.appearanceLinkage.readingMode==ReadingDisplayMode.automatic}
             screenshot("after-auto")
             click(I18n.t("appearance.link_ambient"))
-            await("Ambient did not resolve light"){vm.ambientAppearanceDark==false && !vm.readingDark}
-            check(vm.isDarkMode && vm.appearanceLinkage.readingSource==AutomaticAppearanceSource.ambient)
+            await("Ambient did not resolve light"){vm.settings.ambientAppearanceDark==false && !vm.settings.readingDark}
+            check(vm.settings.isDarkMode && vm.settings.appearanceLinkage.readingSource==AutomaticAppearanceSource.ambient)
             screenshot("independent-ambient")
             click(I18n.t("appearance.link_relink_reading"))
-            await("Reading relink"){vm.isDarkMode && vm.readingDark && vm.appearanceLinkage.readingLinked}
+            await("Reading relink"){vm.settings.isDarkMode && vm.settings.readingDark && vm.settings.appearanceLinkage.readingLinked}
             val stored=context.getSharedPreferences("reader_settings",0).getString(AppearanceLinkage.storageKey,null)
-            check(AppearanceLinkage.decode(stored)==vm.appearanceLinkage)
-            check(vm.fontSize==size && vm.currentChapter to vm.currentBlock==anchor)
+            check(AppearanceLinkage.decode(stored)==vm.settings.appearanceLinkage)
+            check(vm.settings.layout.fontSize==size && vm.currentChapter to vm.currentBlock==anchor)
             report.put("passed",true).put("production_activity",true).put("linked_shortcut_and_exit",true).put("real_chain_buttons",true).put("independent_reading",true).put("ambient_conflict",true).put("relink",true).put("persisted",true).put("anchor_and_font_preserved",true)
         } catch(failure:Throwable){report.put("passed",false).put("error",failure.toString());screenshot("failure")}
         File(out,"result.json").writeText(report.toString(2))

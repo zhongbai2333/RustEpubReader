@@ -7,7 +7,6 @@ import java.io.File
 import java.io.FileReader
 import java.nio.LongBuffer
 import kotlin.math.exp
-import kotlin.math.ln
 
 /**
  * Chinese Spelling Correction engine for Android.
@@ -58,11 +57,12 @@ class CscEngine {
         // Create ONNX session
         val ortEnv = OrtEnvironment.getEnvironment()
         env = ortEnv
-        val opts = OrtSession.SessionOptions().apply {
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setIntraOpNumThreads(2)
+        require(vocab.isNotEmpty()) { "Empty correction vocabulary" }
+        session = OrtSession.SessionOptions().use { options ->
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            options.setIntraOpNumThreads(2)
+            ortEnv.createSession(modelFile.absolutePath, options)
         }
-        session = ortEnv.createSession(modelFile.absolutePath, opts)
         Log.i(TAG, "CSC model loaded: vocab=${vocab.size}")
     }
 
@@ -81,52 +81,28 @@ class CscEngine {
         if (!isReady) return emptyList()
 
         val corrections = mutableListOf<CorrectionInfo>()
-        var cumulativeOffset = 0
-        var current = StringBuilder()
-        var segCharStart = 0
-
-        for (ch in text) {
-            current.append(ch)
-            if (ch in "。！？；\n") {
-                val trimmed = current.toString().trim()
-                if (trimmed.isNotEmpty()) {
-                    val leadingWs = current.toString().takeWhile { it.isWhitespace() }.length
-                    try {
-                        val results = inferSentence(trimmed, threshold)
-                        for (c in results) {
-                            corrections.add(c.copy(charOffset = c.charOffset + segCharStart + leadingWs))
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "inferSentence failed", e)
+        var start = 0
+        for (end in text.indices) {
+            if (text[end] !in "。！？；\n" && end != text.lastIndex) continue
+            while (start <= end && text[start].isWhitespace()) start++
+            if (start <= end) {
+                val sentence = text.substring(start, end + 1).trimEnd()
+                try {
+                    for (item in inferSentence(sentence, threshold)) {
+                        corrections.add(item.copy(charOffset = start + item.charOffset))
                     }
+                } catch (failure: Exception) {
+                    Log.w(TAG, "Sentence inference failed", failure)
                 }
-                cumulativeOffset += current.toString().toList().size
-                segCharStart = cumulativeOffset
-                current = StringBuilder()
             }
+            start = end + 1
         }
-        // Last segment
-        val trimmed = current.toString().trim()
-        if (trimmed.isNotEmpty()) {
-            val leadingWs = current.toString().takeWhile { it.isWhitespace() }.length
-            try {
-                val results = inferSentence(trimmed, threshold)
-                for (c in results) {
-                    corrections.add(c.copy(charOffset = c.charOffset + segCharStart + leadingWs))
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "inferSentence failed", e)
-            }
-        }
-
         return corrections
     }
 
     private fun inferSentence(sentence: String, threshold: Float): List<CorrectionInfo> {
         val sess = session ?: return emptyList()
-        Log.d(TAG, "inferSentence input: '$sentence'")
         val encoded = encode(sentence)
-        Log.d(TAG, "encoded inputIds (first 20): ${encoded.inputIds.take(20).mapIndexed { i, id -> "[$i]=$id(${idToToken(id.toInt()) ?: "?"})" }.joinToString()}")
 
         // Create input tensors
         val inputIdsBuffer = LongBuffer.wrap(encoded.inputIds.toLongArray())
@@ -135,18 +111,24 @@ class CscEngine {
         val shape = longArrayOf(1, MAX_SEQ_LEN.toLong())
 
         val ortEnv = env ?: return emptyList()
-        val inputIdsTensor = OnnxTensor.createTensor(ortEnv, inputIdsBuffer, shape)
-        val attentionMaskTensor = OnnxTensor.createTensor(ortEnv, attentionMaskBuffer, shape)
-        val tokenTypeIdsTensor = OnnxTensor.createTensor(ortEnv, tokenTypeIdsBuffer, shape)
+        return OnnxTensor.createTensor(ortEnv, inputIdsBuffer, shape).use { ids ->
+            OnnxTensor.createTensor(ortEnv, attentionMaskBuffer, shape).use { mask ->
+                OnnxTensor.createTensor(ortEnv, tokenTypeIdsBuffer, shape).use { types ->
+                    val inputs = mapOf("input_ids" to ids, "attention_mask" to mask, "token_type_ids" to types)
+                    sess.run(inputs).use { outputs ->
+                        decode(sentence, encoded, outputs[0] as OnnxTensor, threshold)
+                    }
+                }
+            }
+        }
+    }
 
-        val inputs = mapOf(
-            "input_ids" to inputIdsTensor,
-            "attention_mask" to attentionMaskTensor,
-            "token_type_ids" to tokenTypeIdsTensor
-        )
-
-        val outputs = sess.run(inputs)
-        val outputTensor = outputs[0] as OnnxTensor
+    private fun decode(
+        sentence: String,
+        encoded: EncodedInput,
+        outputTensor: OnnxTensor,
+        threshold: Float,
+    ): List<CorrectionInfo> {
         // Shape: [1, seq_len, vocab_size]
         val logits = outputTensor.floatBuffer
         val outputShape = outputTensor.info.shape
@@ -194,8 +176,6 @@ class CscEngine {
             val originalChar = if (charStart < chars.size) chars[charStart].toString()
             else idToToken(inputId.toInt()) ?: continue
 
-            Log.d(TAG, "pos=$pos, inputId=$inputId(${idToToken(inputId.toInt())}), predictedId=$predictedId(${idToToken(predictedId)}), charStart=$charStart, chars[$charStart]='${if (charStart < chars.size) chars[charStart] else '?'}'")
-
             // Filter 3: CJK only
             val origCh = originalChar.firstOrNull() ?: continue
             if (!isCjkChar(origCh)) continue
@@ -225,17 +205,6 @@ class CscEngine {
                 )
             )
         }
-
-        // Debug: log all corrections
-        for (c in corrections) {
-            Log.d(TAG, "CSC correction: '${c.original}' -> '${c.corrected}' (conf=${c.confidence}, offset=${c.charOffset}), sentence[${c.charOffset}]='${if (c.charOffset < chars.size) chars[c.charOffset] else '?'}'")
-        }
-
-        // Clean up tensors
-        inputIdsTensor.close()
-        attentionMaskTensor.close()
-        tokenTypeIdsTensor.close()
-        outputs.close()
 
         return corrections
     }

@@ -136,6 +136,7 @@ struct Runtime {
 }
 static RUNTIMES: LazyLock<Mutex<HashMap<String, Arc<Mutex<Runtime>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(feature = "github-sync")]
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 fn runtime(root: &str) -> Arc<Mutex<Runtime>> {
     RUNTIMES
@@ -453,6 +454,7 @@ fn history(root: &str) -> Vec<History> {
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default()
 }
+#[cfg(feature = "github-sync")]
 fn add_history(root: &str, entry: History) -> Result<(), String> {
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = history(root);
@@ -460,6 +462,7 @@ fn add_history(root: &str, entry: History) -> Result<(), String> {
     entries.push(entry);
     write_history(root, &entries)
 }
+#[cfg(feature = "github-sync")]
 fn remove_history(root: &str, id: &str) -> Result<(), String> {
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     write_history(
@@ -470,6 +473,7 @@ fn remove_history(root: &str, id: &str) -> Result<(), String> {
             .collect::<Vec<_>>(),
     )
 }
+#[cfg(feature = "github-sync")]
 fn write_history(root: &str, entries: &[History]) -> Result<(), String> {
     let path = Path::new(root).join("book-share-history.json");
     let temporary =

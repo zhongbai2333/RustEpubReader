@@ -97,7 +97,7 @@ impl ArchiveStore {
     fn save(&self, root: &str) -> Result<(), String> {
         let _access = super::access::lock(root)?;
         std::fs::create_dir_all(root).map_err(|_| "Cannot save book archive")?;
-        super::write_rename_file(
+        crate::storage::replace(
             &Path::new(root).join("book-lifecycle.json"),
             &serde_json::to_vec(self).map_err(|_| "Cannot encode book archive")?,
         )
@@ -243,6 +243,12 @@ impl ArchiveStore {
             merge_states(&mut states, &snapshot.lifecycle);
         }
         let mut store = Self::load(root)?;
+        // A batch import may have finished while the request was in flight.
+        // Refresh under the lease before reconciling or indexing the visible books.
+        library.refresh_current(root)?;
+        if states.is_empty() && store.records.is_empty() {
+            return Ok(());
+        }
         for (hash, state) in states {
             let record = store.records.entry(hash).or_insert_with(|| ArchivedBook {
                 lifecycle: state.clone(),
@@ -349,38 +355,29 @@ pub fn restore_download(
     hash: &str,
     bytes: &[u8],
 ) -> Result<Option<BookEntry>, String> {
-    let _access = super::access::lock(root)?;
-    let store = ArchiveStore::load(root)?;
-    let Some(record) = store.records.get(hash) else {
-        return Ok(None);
-    };
-    if record.lifecycle.state != BookState::Active {
-        return Err("Book is archived".into());
-    }
-    let Some(entry) = &record.entry else {
-        return Ok(None);
-    };
-    let expected = Path::new(root)
-        .join("books")
-        .join(format!("{}.epub", entry.id));
-    if !super::is_uuid_like(&entry.id)
-        || expected != Path::new(&entry.path)
-        || crate::bytes_hash(bytes) != hash
-    {
-        return Err("Cannot restore archived book".into());
-    }
-    super::write_rename_file(&expected, bytes)?;
-    library.restore_entry(root, entry.clone())?;
-    Ok(Some(entry.clone()))
+    restore_source(root, library, hash, super::ImportSource::Bytes(bytes))
 }
 
-/// Restore an owned archived identity from a verified staged file without
-/// materializing the entire publication in memory.
+/// A staged file stays disk-backed throughout restore.
 pub fn restore_download_file(
     root: &str,
     library: &mut Library,
     hash: &str,
     source: &Path,
+) -> Result<Option<BookEntry>, String> {
+    restore_source(
+        root,
+        library,
+        hash,
+        super::ImportSource::File(source.to_str().ok_or("Invalid staging path")?, None),
+    )
+}
+
+fn restore_source(
+    root: &str,
+    library: &mut Library,
+    hash: &str,
+    source: super::ImportSource<'_>,
 ) -> Result<Option<BookEntry>, String> {
     let _access = super::access::lock(root)?;
     let store = ArchiveStore::load(root)?;
@@ -396,31 +393,38 @@ pub fn restore_download_file(
     let expected = Path::new(root)
         .join("books")
         .join(format!("{}.epub", entry.id));
-    if !super::is_uuid_like(&entry.id)
-        || expected != Path::new(&entry.path)
-        || crate::file_hash(&source.to_string_lossy())? != hash
-    {
+    if !super::is_uuid_like(&entry.id) || expected != Path::new(&entry.path) {
         return Err("Cannot restore archived book".into());
     }
-    if crate::file_hash(&expected.to_string_lossy()).is_ok_and(|v| v == hash) {
-        library.restore_entry(root, entry.clone())?;
-        return Ok(Some(entry.clone()));
+    match source {
+        super::ImportSource::Bytes(bytes) if crate::bytes_hash(bytes) == hash => {
+            crate::storage::replace(&expected, bytes)?
+        }
+        super::ImportSource::File(path, _) if crate::file_hash(path)? == hash => {
+            if !crate::file_hash(&entry.path).is_ok_and(|v| v == hash) {
+                copy_verified(Path::new(path), &expected, hash)?;
+            }
+        }
+        _ => return Err("Cannot restore archived book".into()),
     }
+    library.restore_entry(root, entry.clone())?;
+    Ok(Some(entry.clone()))
+}
+
+fn copy_verified(source: &Path, expected: &Path, hash: &str) -> Result<(), String> {
     let temporary = expected.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         std::fs::copy(source, &temporary).map_err(|_| "Cannot copy restored book")?;
         if crate::file_hash(&temporary.to_string_lossy())? != hash {
             return Err("Restored book integrity check failed".into());
         }
-        std::fs::rename(&temporary, &expected).map_err(|_| "Cannot finalize restored book")?;
+        std::fs::rename(&temporary, expected).map_err(|_| "Cannot finalize restored book")?;
         Ok::<_, String>(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result?;
-    library.restore_entry(root, entry.clone())?;
-    Ok(Some(entry.clone()))
+    result
 }
 
 pub fn dispatch(root: &str, request: &serde_json::Value) -> Result<serde_json::Value, String> {

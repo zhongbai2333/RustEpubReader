@@ -1,30 +1,37 @@
 package com.zhongbai233.epub.reader.tts
 
-import com.zhongbai233.epub.reader.i18n.I18n
-
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.util.Log
+import com.zhongbai233.epub.reader.i18n.I18n
 import com.zhongbai233.epub.reader.model.ContentBlock
+import com.zhongbai233.epub.reader.model.readerSourceText
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.io.FileOutputStream
+
+internal interface SpeechEngine {
+    /** Returns null on synthesis failure. Cancellation must propagate to the caller. */
+    suspend fun synthesize(text: String, voice: String, rate: Int, volume: Int): ByteArray?
+    fun shutdown()
+}
 
 /**
  * TTS playback manager — handles block-by-block synthesis and playback
  * with prefetch for gapless audio.
  */
-class TtsManager(context: Context) {
+internal class TtsManager(
+    context: Context,
+    private val engine: SpeechEngine = EdgeTtsEngine(),
+) {
 
     companion object {
         private const val TAG = "TtsManager"
     }
 
-    private val engine = EdgeTtsEngine(context.cacheDir)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val cacheDir = File(context.cacheDir, "tts_audio").also { it.mkdirs() }
 
@@ -45,6 +52,12 @@ class TtsManager(context: Context) {
     var voiceName: String = "zh-CN-XiaoxiaoNeural"
     var rate: Int = 0
     var volume: Int = 0
+    // Playback gain is independent of the synthesis volume and system volume.
+    var playbackGain = 1f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            mediaPlayer?.setVolume(field, field)
+        }
 
     // ── Internal state ──
     private var blocks: List<ContentBlock> = emptyList()
@@ -55,48 +68,50 @@ class TtsManager(context: Context) {
     private var prefetchBytes: ByteArray? = null
     private var synthesisJob: Job? = null
     private var currentTempFile: File? = null
-    private var prefetchTempFile: File? = null
 
-    /**
-     * Start TTS playback from the beginning of the chapter.
-     */
-    fun start(chapterBlocks: List<ContentBlock>) {
-        stop()
-        blocks = chapterBlocks
-        val first = nextReadableBlock(0)
-        if (first >= blocks.size) {
-            _status.value = I18n.t("tts.book_done")
-            return
-        }
-        _playing.value = true
-        _paused.value = false
-        _currentBlock.value = first
-        synthesizeAndPlay(first)
+    fun start(chapterBlocks: List<ContentBlock>) = startFrom(chapterBlocks, 0)
+
+    // Edge playback here has no word marks. Use the elapsed fraction of the
+    // current clip only to choose a page; never persist this interpolated index.
+    fun playingFrom(source: List<ContentBlock>) = playing.value && source === blocks
+    var chapterFinished = false
+        private set
+    private var initialOffset = 0
+    val playbackOffset: Int get() {
+        val length = blockText(_currentBlock.value).length
+        val fraction = runCatching {
+            mediaPlayer?.let { it.currentPosition.toDouble() / it.duration.coerceAtLeast(1) }
+        }.getOrNull() ?: 0.0
+        return initialOffset + ((length - initialOffset).coerceAtLeast(0) * fraction.coerceIn(0.0, 0.999999)).toInt()
     }
 
-    /**
-     * Start TTS playback from a specific block index.
-     */
-    fun startFrom(chapterBlocks: List<ContentBlock>, blockIndex: Int) {
+    fun startFrom(chapterBlocks: List<ContentBlock>, blockIndex: Int, offset: Int = 0) {
         stop()
         blocks = chapterBlocks
-        val target = nextReadableBlock(blockIndex)
+        val target = nextReadableBlock(blockIndex.coerceAtLeast(0))
         if (target >= blocks.size) {
-            _status.value = I18n.t("tts.book_done")
+            finish("tts.book_done", completed = true)
             return
         }
         _playing.value = true
         _paused.value = false
+        if (target == blockIndex) {
+            val text = blockText(target)
+            initialOffset = offset.coerceIn(0, text.length)
+            if (initialOffset in 1 until text.length && text[initialOffset].isLowSurrogate()) initialOffset--
+        }
         _currentBlock.value = target
         synthesizeAndPlay(target)
     }
 
     fun pause() {
+        if (!_playing.value || _paused.value) return
         mediaPlayer?.pause()
         _paused.value = true
     }
 
     fun resume() {
+        if (!_playing.value || !_paused.value) return
         mediaPlayer?.start()
         _paused.value = false
     }
@@ -106,20 +121,37 @@ class TtsManager(context: Context) {
     }
 
     fun stop() {
+        chapterFinished = false
+        initialOffset = 0
         synthesisJob?.cancel()
         prefetchJob?.cancel()
-        mediaPlayer?.apply {
-            try { stop() } catch (_: Exception) {}
-            release()
-        }
-        mediaPlayer = null
+        synthesisJob = null
+        prefetchJob = null
+        blocks = emptyList()
+        releasePlayer()
         prefetchBytes = null
         prefetchBlock = -1
         _playing.value = false
         _paused.value = false
         _currentBlock.value = -1
         _status.value = ""
-        cleanupTempFiles()
+    }
+
+    private fun finish(message: String, completed: Boolean = false) {
+        stop()
+        chapterFinished = completed
+        _status.value = I18n.t(message)
+    }
+
+    private fun releasePlayer() {
+        mediaPlayer?.run {
+            setOnCompletionListener(null)
+            setOnErrorListener(null)
+            release()
+        }
+        mediaPlayer = null
+        currentTempFile?.delete()
+        currentTempFile = null
     }
 
     fun destroy() {
@@ -131,7 +163,7 @@ class TtsManager(context: Context) {
     // ── Internal logic ──
 
     private fun synthesizeAndPlay(blockIdx: Int) {
-        val text = blockText(blockIdx)
+        val text = blockText(blockIdx).drop(initialOffset)
         if (text.isBlank()) {
             advanceToNext()
             return
@@ -145,12 +177,9 @@ class TtsManager(context: Context) {
 
             if (bytes != null) {
                 _status.value = ""
-                playBytes(bytes)
-                // Start prefetching next block
-                startPrefetch(blockIdx)
+                if (playBytes(bytes)) startPrefetch(blockIdx)
             } else {
-                _status.value = I18n.t("tts.error_synthesis_failed")
-                _playing.value = false
+                finish("tts.error_synthesis_failed")
             }
         }
     }
@@ -163,11 +192,6 @@ class TtsManager(context: Context) {
             return
         }
         val text = blockText(next)
-        if (text.isBlank()) {
-            prefetchBytes = null
-            prefetchBlock = -1
-            return
-        }
 
         prefetchBlock = next
         prefetchBytes = null
@@ -183,12 +207,11 @@ class TtsManager(context: Context) {
     private fun advanceToNext() {
         val next = nextReadableBlock(_currentBlock.value + 1)
         if (next >= blocks.size) {
-            // Chapter finished
-            _status.value = I18n.t("tts.chapter_done")
-            _playing.value = false
-            _currentBlock.value = -1
+            finish("tts.chapter_done", completed = true)
             return
         }
+        initialOffset = 0
+        releasePlayer()
         _currentBlock.value = next
 
         // Check if prefetch is ready
@@ -196,78 +219,51 @@ class TtsManager(context: Context) {
             val bytes = prefetchBytes!!
             prefetchBytes = null
             _status.value = ""
-            scope.launch {
-                playBytes(bytes)
-                startPrefetch(next)
-            }
+            if (playBytes(bytes)) startPrefetch(next)
         } else {
             synthesizeAndPlay(next)
         }
     }
 
-    private fun playBytes(bytes: ByteArray) {
-        mediaPlayer?.apply {
-            try { stop() } catch (_: Exception) {}
-            release()
-        }
-        cleanupTempFiles()
-
-        try {
-            // Write to temp file (MediaPlayer needs a FileDescriptor)
-            val tempFile = File(cacheDir, "tts_current.mp3")
-            FileOutputStream(tempFile).use { it.write(bytes) }
+    private fun playBytes(bytes: ByteArray): Boolean {
+        releasePlayer()
+        return try {
+            val tempFile = File.createTempFile("clip-", ".mp3", cacheDir)
             currentTempFile = tempFile
-
-            mediaPlayer = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
-                )
-                setDataSource(tempFile.absolutePath)
-                prepare()
-                setOnCompletionListener { advanceToNext() }
-                setOnErrorListener { _, what, extra ->
-                    Log.e(TAG, "MediaPlayer error: what=$what extra=$extra")
-                    _status.value = I18n.t("tts.error_playback")
-                    _playing.value = false
-                    true
-                }
-                start()
+            tempFile.writeBytes(bytes)
+            val player = MediaPlayer()
+            mediaPlayer = player
+            player.setAudioAttributes(
+                AudioAttributes.Builder().setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setUsage(AudioAttributes.USAGE_MEDIA).build()
+            )
+            player.setDataSource(tempFile.absolutePath)
+            player.prepare()
+            player.setOnCompletionListener { completed ->
+                if (completed === mediaPlayer) advanceToNext()
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "playBytes failed", e)
-            _status.value = I18n.t("tts.error_playback")
-            _playing.value = false
+            player.setOnErrorListener { failed, what, extra ->
+                if (failed === mediaPlayer) {
+                    Log.e(TAG, "MediaPlayer error: what=$what extra=$extra")
+                    finish("tts.error_playback")
+                }
+                true
+            }
+            player.setVolume(playbackGain, playbackGain)
+            if (!_paused.value) player.start()
+            true
+        } catch (failure: Exception) {
+            Log.e(TAG, "Playback failed", failure)
+            finish("tts.error_playback")
+            false
         }
     }
 
     private fun nextReadableBlock(from: Int): Int {
-        var idx = from
-        while (idx < blocks.size) {
-            when (blocks[idx]) {
-                is ContentBlock.Paragraph,
-                is ContentBlock.Heading -> return idx
-                else -> idx++
-            }
-        }
-        return idx
+        var index = from
+        while (index < blocks.size && blockText(index).isBlank()) index++
+        return index
     }
 
-    private fun blockText(idx: Int): String {
-        if (idx < 0 || idx >= blocks.size) return ""
-        return when (val block = blocks[idx]) {
-            is ContentBlock.Paragraph -> block.spans.joinToString("") { it.text }
-            is ContentBlock.Heading -> block.spans.joinToString("") { it.text }
-            else -> ""
-        }
-    }
-
-    private fun cleanupTempFiles() {
-        currentTempFile?.delete()
-        currentTempFile = null
-        prefetchTempFile?.delete()
-        prefetchTempFile = null
-    }
+    private fun blockText(index: Int) = readerSourceText(blocks.getOrNull(index))
 }

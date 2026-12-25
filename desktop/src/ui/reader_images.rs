@@ -147,7 +147,6 @@ fn decode_queue() -> &'static mpsc::SyncSender<DecodeJob> {
     })
 }
 
-#[cfg(test)]
 pub(crate) fn fitted_size(data: &[u8], width: f32, max_height: f32) -> Option<egui::Vec2> {
     let native = dimensions(data)?;
     let factor = (width.max(1.) / native.x)
@@ -208,7 +207,7 @@ struct ImageCache {
 }
 
 #[cfg(test)]
-pub(crate) fn paint(
+fn paint(
     ui: &mut egui::Ui,
     data: &Arc<Vec<u8>>,
     alt: Option<&str>,
@@ -228,17 +227,16 @@ pub(crate) fn paint(
         &Default::default(),
     );
 }
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn styled_paint(
-    ui: &mut egui::Ui,
+// Floating pages supply their own destination rectangles and share the
+// asynchronous decoder, texture budget, and failure state with the reader.
+pub(super) fn texture(
+    ui: &egui::Ui,
     data: &Arc<Vec<u8>>,
-    alt: Option<&str>,
     width: f32,
     max_height: f32,
     font: f32,
-    i18n: &reader_core::i18n::I18n,
     style: &reader_core::epub::native::NativeStyle,
-) {
+) -> (Option<egui::TextureHandle>, Option<egui::Vec2>, bool) {
     let key = Arc::as_ptr(data) as usize;
     let pass = ui.ctx().cumulative_pass_nr();
     let cache_id = egui::Id::new("epub_illustrations");
@@ -369,14 +367,26 @@ pub(crate) fn styled_paint(
         let entry = cache.entries.get_mut(&key).unwrap();
         entry.used = cache.clock;
         entry.pass = pass;
-        entry.texture.clone()
+        (entry.texture.clone(), entry.natural, entry.failed)
     };
     ui.ctx()
         .data_mut(|store| store.insert_temp(cache_id, cache));
-    let natural = ui
-        .ctx()
-        .data(|store| store.get_temp::<ImageCache>(cache_id))
-        .and_then(|cache| cache.entries.get(&key).and_then(|e| e.natural));
+    texture
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn styled_paint(
+    ui: &mut egui::Ui,
+    data: &Arc<Vec<u8>>,
+    alt: Option<&str>,
+    width: f32,
+    max_height: f32,
+    font: f32,
+    i18n: &reader_core::i18n::I18n,
+    style: &reader_core::epub::native::NativeStyle,
+) {
+    let key = Arc::as_ptr(data) as usize;
+    let (texture, natural, failed) = texture(ui, data, width, max_height, font, style);
     let size = natural.map(|n| {
         let (w, h) = style.image_size(n.x, n.y, font, width, max_height);
         egui::vec2(w, h)
@@ -395,11 +405,7 @@ pub(crate) fn styled_paint(
                 egui::Color32::WHITE,
             );
         } else if ui.is_visible() {
-            if ui
-                .ctx()
-                .data(|store| store.get_temp::<ImageCache>(cache_id))
-                .is_some_and(|cache| cache.entries[&key].failed)
-            {
+            if failed {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -603,7 +609,10 @@ pub(crate) fn diagnostic_visible(ctx: &egui::Context) -> (usize, usize, Vec<usiz
 mod tests {
     use super::super::{
         reader::paginate_blocks,
-        reader_block::{estimate_block_height, render_content_layout},
+        reader_block::{
+            estimate_block_height, render_content_layout, ChapterContent, ContentSlice,
+            ContentStyle,
+        },
         reader_state::set_spacing,
     };
     use super::*;
@@ -783,23 +792,27 @@ mod tests {
                                 let mut link = None;
                                 render_content_layout(
                                     ui,
-                                    0.,
-                                    width,
-                                    &ch.title,
-                                    &ch.blocks,
-                                    0,
-                                    ch.blocks.len(),
-                                    true,
-                                    None,
-                                    16.,
-                                    1.5,
-                                    egui::Color32::WHITE,
-                                    chapter,
-                                    None,
-                                    "Sans",
-                                    &i18n,
+                                    ContentStyle {
+                                        h_margin: 0.,
+                                        text_width: width,
+                                        font_size: 16.,
+                                        title_font_scale: 1.5,
+                                        bg_color: egui::Color32::WHITE,
+                                        font_color: None,
+                                        font_family_name: "Sans",
+                                        i18n: &i18n,
+                                    },
+                                    &ChapterContent {
+                                        index: chapter,
+                                        chapter: ch,
+                                        highlights: &HashMap::new(),
+                                    },
+                                    ContentSlice {
+                                        blocks: 0..ch.blocks.len(),
+                                        show_title: true,
+                                        fragment: None,
+                                    },
                                     &mut link,
-                                    &HashMap::new(),
                                 );
                             });
                         })

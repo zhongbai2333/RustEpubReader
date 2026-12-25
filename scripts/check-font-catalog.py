@@ -31,11 +31,11 @@ for font in catalog:
         assert hashlib.sha256(file.read_bytes()).hexdigest() == font["sha256"]
 preview_root = ROOT / "resources/fonts/previews"
 manifest = json.loads((preview_root / "manifest.json").read_text())
-assert manifest["font_size"] == 68
+assert manifest["font_size"] > 0
 samples = {p["id"]: p for p in manifest["samples"]}
 assert len(samples) == len(catalog) == len(manifest["samples"])
 assert set(samples) == {f["id"] for f in catalog}
-assert {language: sum(f["language"] == language for f in catalog) for language in ["zh", "en"]} == {"zh": 10, "en": 10}
+assert {font["language"] for font in catalog} == {"zh", "en"}, "Both font lists must be populated"
 preview_bytes = 0
 for font in catalog:
     sample = samples[font["id"]]

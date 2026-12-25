@@ -26,10 +26,12 @@ pub struct LoadedChapter {
 }
 #[derive(Debug)]
 pub struct ChapterStore {
+    indexed_hash: String,
     archive: Mutex<Arc<RbookEpub>>,
     resources: Arc<super::super::native::NativeResources>,
     slots: Vec<Slot>,
     image_paths: Vec<String>,
+    decoding: Mutex<()>,
     cache: Mutex<VecDeque<(usize, Arc<LoadedChapter>)>>,
     loads: AtomicUsize,
     probes: usize,
@@ -54,14 +56,26 @@ impl ChapterStore {
         Ok(())
     }
 
+    fn cached(&self, index: usize) -> Option<Arc<LoadedChapter>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let at = cache.iter().position(|(i, _)| *i == index)?;
+        let value = cache.remove(at)?;
+        let result = value.1.clone();
+        cache.push_back(value);
+        Some(result)
+    }
+
     fn load(&self, index: usize) -> Result<Arc<LoadedChapter>, String> {
         crate::open_operation::check()?;
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = cache.iter().position(|(i, _)| *i == index) {
-            let value = cache.remove(at).unwrap();
-            let result = value.1.clone();
-            cache.push_back(value);
-            return Ok(result);
+        if let Some(chapter) = self.cached(index) {
+            return Ok(chapter);
+        }
+        // Keep peak decoding memory bounded while allowing cache hits during
+        // ZIP reads and HTML parsing. Never wait for decoding with cache held.
+        let _decoding = self.decoding.lock().unwrap_or_else(|e| e.into_inner());
+        crate::open_operation::check()?;
+        if let Some(chapter) = self.cached(index) {
+            return Ok(chapter);
         }
         let slot = self
             .slots
@@ -178,6 +192,7 @@ impl ChapterStore {
         });
         self.loads.fetch_add(1, Ordering::Relaxed);
         crate::open_operation::check()?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.push_back((index, value.clone()));
         while cache.len() > 1
             && (cache.len() > 8
@@ -270,6 +285,8 @@ impl EpubBook {
         } else {
             String::new()
         };
+        // Rebuild old TOC matches in place, keeping the existing cache namespace.
+        const INDEX_VERSION: u32 = 2;
         let cache_path = index_dir.map(|p| p.join(format!("chapter-index-v1-{hash}.json")));
         let allowed: HashSet<String> = epub
             .spine()
@@ -288,7 +305,7 @@ impl EpubBook {
             })
             .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
             .filter(|v| {
-                v.version == 1
+                v.version == INDEX_VERSION
                     && v.hash == hash
                     && v.slots.len() <= 100_000
                     && v.slots.iter().all(|s| {
@@ -302,10 +319,7 @@ impl EpubBook {
             index
         } else {
             let toc_items = collect_toc_items(&epub);
-            let toc_paths: Vec<_> = toc_items
-                .iter()
-                .map(|(_, p)| PreparedPath::new(p))
-                .collect();
+            let toc_index = TocIndex::new(&toc_items);
             let fake_images: HashMap<_, _> =
                 image_paths.iter().map(|p| (p.clone(), vec![1])).collect();
             let mut slots: Vec<Slot> = Vec::new();
@@ -365,8 +379,7 @@ impl EpubBook {
                     }
                     continue;
                 }
-                let prepared = PreparedPath::new(&path);
-                let matched = toc_paths.iter().position(|p| prepared.matches(p));
+                let matched = toc_index.find(&path);
                 let title = matched
                     .map(|i| toc_items[i].0.clone())
                     .unwrap_or_else(|| format!("第 {} 章", slots.len() + 1));
@@ -409,7 +422,7 @@ impl EpubBook {
                     .collect();
             }
             let value = Index {
-                version: 1,
+                version: INDEX_VERSION,
                 hash,
                 slots,
                 toc,
@@ -428,7 +441,7 @@ impl EpubBook {
             }
             value
         };
-        let chapters = index
+        let chapters: Vec<_> = index
             .slots
             .iter()
             .map(|s| Chapter {
@@ -442,7 +455,7 @@ impl EpubBook {
                 native_document: Default::default(),
             })
             .collect();
-        let (chapter_reviews, review_chapter_indices) = review_catalogue(&index.slots);
+        let (chapter_reviews, review_chapter_indices) = review_catalogue(&chapters);
         crate::open_operation::check()?;
         let resources = Arc::new(super::super::native::NativeResources::new(epub.clone()));
         Ok(Self {
@@ -461,13 +474,20 @@ impl EpubBook {
             chapter_store: Some(Arc::new(ChapterStore {
                 archive: Mutex::new(epub),
                 resources,
+                indexed_hash: index.hash,
                 slots: index.slots,
                 image_paths,
+                decoding: Default::default(),
                 cache: Default::default(),
                 loads: AtomicUsize::new(0),
                 probes,
             })),
         })
+    }
+    /// Digest already computed for a hash-keyed index, absent for uncached opens.
+    pub fn indexed_hash(&self) -> Option<&str> {
+        let hash = &self.chapter_store.as_ref()?.indexed_hash;
+        (!hash.is_empty()).then_some(hash.as_str())
     }
     pub fn loaded_chapter(&self, index: usize) -> Result<Arc<LoadedChapter>, String> {
         if let Some(store) = &self.chapter_store {
@@ -562,26 +582,6 @@ impl EpubBook {
         Ok(evicted)
     }
 }
-fn review_catalogue(slots: &[Slot]) -> (HashMap<usize, usize>, HashSet<usize>) {
-    let mut links = HashMap::new();
-    let mut indices = HashSet::new();
-    for (i, s) in slots.iter().enumerate() {
-        if let Some(base) = s.title.strip_suffix(" - 段评") {
-            indices.insert(i);
-            let ordinal = slots[..i].iter().filter(|v| v.title == s.title).count();
-            if let Some((main, _)) = slots
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.title == base)
-                .nth(ordinal)
-            {
-                links.insert(main, i);
-            }
-        }
-    }
-    (links, indices)
-}
-
 /// Bound decompression before allocating a whole resource, including ZIP bombs.
 pub(crate) fn read_bounded(epub: &RbookEpub, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     struct Bytes {

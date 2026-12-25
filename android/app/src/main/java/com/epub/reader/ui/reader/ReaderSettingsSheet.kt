@@ -1,128 +1,57 @@
 package com.zhongbai233.epub.reader.ui.reader
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zhongbai233.epub.reader.i18n.I18n
 import com.zhongbai233.epub.reader.ui.theme.ReaderGeometry
 import com.zhongbai233.epub.reader.util.FontItem
+import com.zhongbai233.epub.reader.viewmodel.LookupService
+import com.zhongbai233.epub.reader.viewmodel.ReaderCorrections
+import com.zhongbai233.epub.reader.viewmodel.ReaderSettings
 import java.io.File
-import coil.compose.AsyncImage
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.draw.clip
-
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderSettingsSheet(
-    fontSize: Float,
-    scrollMode: Boolean,
-    isDarkMode: Boolean,
-    appearance: com.zhongbai233.epub.reader.model.ReadingAppearance? = null,
-    appearanceDark: Boolean = false,
-    appearanceLinkage: com.zhongbai233.epub.reader.model.AppearanceLinkage? = null,
-    systemAppearanceDark: Boolean = false,
-    ambientAppearanceDark: Boolean? = null,
-    onLinkageChange: (com.zhongbai233.epub.reader.model.AppearanceLinkage) -> Unit = {},
-    ambientSensorAvailable: Boolean = false,
-    onAppearanceChange: (com.zhongbai233.epub.reader.model.ReadingAppearance) -> Unit = {},
-    previewFontFamily: FontFamily = FontFamily.Default,
-    bgColorIndex: Int,
-    customBgColor: Color,
-    fontColorIndex: Int,
-    customFontColor: Color,
-    fontFamilyName: String,
-    latinFontFamilyName:String="",
-    onLatinFontFamilyChange:(String)->Unit = {},
-    pageAnimation: String,
-    bgImageEnabled: Boolean,
-    bgImageAlpha: Float,
-    bgImageUri: String? = null,
-    language: String,
-    showImmersiveStatus: Boolean = false,
-    systemFonts: List<FontItem> = emptyList(),
+    settings: ReaderSettings,
+    publication: ReaderPublication,
+    appearance: ReaderAppearance,
     onDismiss: () -> Unit,
-    onFontSizeChange: (Float) -> Unit,
-    onScrollModeChange: (Boolean) -> Unit,
-    onDarkModeChange: (Boolean) -> Unit,
-    onBgColorChange: (Int) -> Unit,
-    onCustomBgColorChange: (Color) -> Unit,
-    onFontColorChange: (Int) -> Unit,
-    onCustomFontColorChange: (Color) -> Unit,
-    onFontFamilyChange: (String) -> Unit,
-    onPageAnimationChange: (String) -> Unit,
-    onBgImageAlphaChange: (Float) -> Unit,
-    onLanguageChange: (String) -> Unit,
-    onShowImmersiveStatusChange: (Boolean) -> Unit = {},
-    onPickBackgroundImage: () -> Unit,
-    onClearBackgroundImage: () -> Unit,
-    // 排版
-    lineSpacing: Float = 1.5f,
-    forceSingleColumn: Boolean = false,
-    onForceSingleColumnChange: (Boolean) -> Unit = {},
-    paraSpacing: Float = 0.5f,
-    textIndent: Int = 2,
-    titleFontScale: Float = 1.5f,
-    onLineSpacingChange: (Float) -> Unit = {},
-    onParaSpacingChange: (Float) -> Unit = {},
-    onTextIndentChange: (Int) -> Unit = {},
-    onTitleFontScaleChange: (Float) -> Unit = {},
-    // API
-    translateApiUrl: String = "",
-    translateApiKey: String = "",
-    translateApiModel:String="gpt-4o-mini",
-    dictionaryApiModel:String="gpt-4o-mini",
-    translateApiProvider:String="openai",
-    dictionaryApiProvider:String="openai",
-    onTranslateApiModelChange:(String)->Unit={},
-    onDictionaryApiModelChange:(String)->Unit={},
-    onTranslateApiProviderChange:(String)->Unit={},
-    onDictionaryApiProviderChange:(String)->Unit={},
-    dictionaryApiUrl: String = "",
-    dictionaryApiKey: String = "",
-    onTranslateApiUrlChange: (String) -> Unit = {},
-    onTranslateApiKeyChange: (String) -> Unit = {},
-    onDictionaryApiUrlChange: (String) -> Unit = {},
-    onDictionaryApiKeyChange: (String) -> Unit = {},
-    scriptsEnabled: Boolean = true,
-    onScriptsEnabledChange: (Boolean) -> Unit = {},
-    cssPolicy: String = "mixed",
-    onCssPolicyChange: (String) -> Unit = {},
 ) {
+    val layout = settings.layout
+    val cssPolicy = publication.css
     var more by rememberSaveable { mutableStateOf(false) }
     var fontPicker by remember { mutableStateOf(false) }
-    var latinPicker by remember {mutableStateOf(false)}
+    var latinPicker by remember { mutableStateOf(false) }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val readingScroll = rememberScrollState()
     val moreScroll = rememberScrollState()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val closeSheet = rememberReaderSheetDismiss(sheet, onDismiss)
-    val themeNames = listOf("color.warm_white", "color.light_gray", "color.bean_green", "color.deep_night", "color.graphite").map { I18n.t(it) } + I18n.t("settings.custom")
-    val papers = listOf(Color(0xFFF5F0E8), Color(0xFFF1F3F5), Color(0xFFE8F0E8), Color(0xFF1A1A1A), Color(0xFF24262B), customBgColor)
     val manualTypography = cssPolicy != "publisher"
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, sheetMaxWidth = 560.dp,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -134,183 +63,67 @@ internal fun ReaderSettingsSheet(
             }
             Column(Modifier.weight(1f).verticalScroll(if (more) moreScroll else readingScroll).padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (more) {
-            // ─── 语言选择 ───
-            Spacer(Modifier.height(12.dp))
-            Text(I18n.t("settings.language"))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-            ) {
-                I18n.availableLanguages.forEach { (code, label) ->
-                    val selected = if (I18n.isAuto) code == "auto" else code == I18n.currentCode
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onLanguageChange(code) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(I18n.t("settings.immersive_status_info"))
-                    Text(
-                        I18n.t("settings.immersive_status_info_desc"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = showImmersiveStatus,
-                    onCheckedChange = onShowImmersiveStatusChange,
-                )
-            }
-
-            // ─── API 设置 ───
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(12.dp))
-            Text(I18n.t("services.title"), style = MaterialTheme.typography.titleMedium)
-            Text(I18n.t("services.notice"),style=MaterialTheme.typography.bodySmall)
-            var showServiceProtocol by remember{mutableStateOf(false)}
-            TextButton(onClick={showServiceProtocol=!showServiceProtocol}){Text(I18n.t("services.json"))}
-            if(showServiceProtocol)Text(I18n.t("services.protocol"),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(8.dp))
-
-            Text(I18n.t("settings.translate_section"), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                FilterChip(selected=translateApiProvider=="openai",onClick={onTranslateApiProviderChange("openai")},label={Text(I18n.t("services.openai"))})
-                FilterChip(selected=translateApiProvider=="json",onClick={onTranslateApiProviderChange("json")},label={Text(I18n.t("services.json"))})
-            }
-            if(translateApiProvider=="openai"){
-                OutlinedTextField(value=translateApiModel,onValueChange=onTranslateApiModelChange,label={Text(I18n.t("services.model"))},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=ReaderGeometry.Shape)
-                Text(I18n.t("services.openai_hint"),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            OutlinedTextField(
-                value = translateApiUrl,
-                onValueChange = onTranslateApiUrlChange,
-                label = { Text(I18n.t("settings.translate_api_url")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-
-                shape = ReaderGeometry.Shape,
-            )
-            Spacer(Modifier.height(4.dp))
-            var translateKeyVisible by remember { mutableStateOf(false) }
-            OutlinedTextField(
-                value = translateApiKey,
-                onValueChange = onTranslateApiKeyChange,
-                label = { Text(I18n.t("settings.translate_api_key")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                visualTransformation =
-                    if (translateKeyVisible)
-                        androidx.compose.ui.text.input.VisualTransformation.None
-                    else androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { translateKeyVisible = !translateKeyVisible }) {
-                        Icon(
-                            if (translateKeyVisible) Icons.Default.VisibilityOff
-                            else Icons.Default.Visibility,
-                            contentDescription = null,
-                        )
-                    }
-                },
-                placeholder = { Text("sk-...") },
-                shape = ReaderGeometry.Shape,
-            )
-
-            Spacer(Modifier.height(12.dp))
-            Text(I18n.t("settings.dictionary_section"), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                FilterChip(selected=dictionaryApiProvider=="openai",onClick={onDictionaryApiProviderChange("openai")},label={Text(I18n.t("services.openai"))})
-                FilterChip(selected=dictionaryApiProvider=="json",onClick={onDictionaryApiProviderChange("json")},label={Text(I18n.t("services.json"))})
-            }
-            if(dictionaryApiProvider=="openai"){
-                OutlinedTextField(value=dictionaryApiModel,onValueChange=onDictionaryApiModelChange,label={Text(I18n.t("services.model"))},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=ReaderGeometry.Shape)
-                Text(I18n.t("services.openai_hint"),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            OutlinedTextField(
-                value = dictionaryApiUrl,
-                onValueChange = onDictionaryApiUrlChange,
-                label = { Text(I18n.t("settings.dictionary_api_url")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-
-                shape = ReaderGeometry.Shape,
-            )
-            Spacer(Modifier.height(4.dp))
-            var dictKeyVisible by remember { mutableStateOf(false) }
-            OutlinedTextField(
-                value = dictionaryApiKey,
-                onValueChange = onDictionaryApiKeyChange,
-                label = { Text(I18n.t("settings.dictionary_api_key")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                visualTransformation =
-                    if (dictKeyVisible) androidx.compose.ui.text.input.VisualTransformation.None
-                    else androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { dictKeyVisible = !dictKeyVisible }) {
-                        Icon(
-                            if (dictKeyVisible) Icons.Default.VisibilityOff
-                            else Icons.Default.Visibility,
-                            contentDescription = null,
-                        )
-                    }
-                },
-                placeholder = { Text("sk-...") },
-                shape = ReaderGeometry.Shape,
-            )
-
-            Row(verticalAlignment=Alignment.CenterVertically){Text(I18n.t("settings.book_scripts"),modifier=Modifier.weight(1f));Switch(checked=scriptsEnabled,onCheckedChange=onScriptsEnabledChange)}
-            Text(I18n.t("settings.book_scripts_desc"),style=MaterialTheme.typography.bodySmall)
-
-            TextButton(onClick={confirmReset=true},modifier=Modifier.fillMaxWidth()) {Text(I18n.t("settings.reset_display"))}
-            Text(I18n.t("settings.reset_display_scope"),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-
+                    MoreSettings(settings, publication) { confirmReset = true }
                 } else {
-                    if(appearanceLinkage != null) SettingsGroup("") {
-                        AppearanceLinkageSettings(appearanceLinkage,systemAppearanceDark,ambientAppearanceDark,ambientSensorAvailable,onLinkageChange)
+                    SettingsGroup("") {
+                        AppearanceLinkageSettings(
+                            settings.appearanceLinkage, settings.systemAppearanceDark, settings.ambientAppearanceDark,
+                            settings.ambientSensorAvailable, settings::updateAppearanceLinkage,
+                        )
                     }
-                    if(appearance != null) SettingsGroup("") {
-                        ReadingAppearanceSettings(appearance, appearanceDark, ambientSensorAvailable, fontSize, previewFontFamily, onAppearanceChange, appearanceLinkage == null)
+                    SettingsGroup("") {
+                        ReadingAppearanceSettings(
+                            settings.readingAppearance, settings.readingDark,
+                            layout.fontSize, appearance.fontFamily, settings::updateReadingAppearance,
+                        )
                     }
                     SettingsGroup(I18n.t("settings.page_turn_method")) {
                         Text(I18n.t("settings.reading_mode"))
-                        SettingChoices(listOf(I18n.t("settings.scroll"), I18n.t("settings.paging")), if(scrollMode) 0 else 1) { onScrollModeChange(it == 0) }
+                        SettingChoices(listOf(I18n.t("settings.scroll"), I18n.t("settings.paging")), if (layout.scroll) 0 else 1) {
+                            settings.updateLayout { copy(scroll = it == 0) }
+                        }
                         Text(I18n.t("settings.page_animation"))
                         val animations = listOf("Realistic", "Slide", "Cover", "None")
-                        SettingChoices(listOf("settings.realistic", "settings.slide", "settings.cover", "settings.none").map {I18n.t(it)}, animations.indexOf(pageAnimation)) { onPageAnimationChange(animations[it]) }
+                        val labels = listOf("settings.realistic", "settings.slide", "settings.cover", "settings.none")
+                        SettingChoices(labels.map { I18n.t(it) }, animations.indexOf(layout.pageAnimation)) {
+                            settings.updateLayout { copy(pageAnimation = animations[it]) }
+                        }
                     }
                     SettingsGroup(I18n.t("settings.font_group")) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onClick = { onFontSizeChange((fontSize - 1).coerceAtLeast(12f)) }, enabled = manualTypography && fontSize > 12, modifier = Modifier.size(48.dp).semantics { contentDescription = I18n.t("settings.font_smaller") }) { Text("A", style = MaterialTheme.typography.titleMedium) }
-                            Text(fontSize.toInt().toString(), style = MaterialTheme.typography.titleLarge)
-                            TextButton(onClick = { onFontSizeChange((fontSize + 1).coerceAtMost(40f)) }, enabled = manualTypography && fontSize < 40, modifier = Modifier.size(48.dp).semantics { contentDescription = I18n.t("settings.font_larger") }) { Text("A", style = MaterialTheme.typography.headlineMedium) }
+                            TextButton(
+                                onClick = { settings.updateLayout { copy(fontSize = fontSize - 1) } },
+                                enabled = manualTypography && layout.fontSize > 12,
+                                modifier = Modifier.size(48.dp).semantics { contentDescription = I18n.t("settings.font_smaller") },
+                            ) { Text("A", style = MaterialTheme.typography.titleMedium) }
+                            Text(layout.fontSize.toInt().toString(), style = MaterialTheme.typography.titleLarge)
+                            TextButton(
+                                onClick = { settings.updateLayout { copy(fontSize = fontSize + 1) } },
+                                enabled = manualTypography && layout.fontSize < 40,
+                                modifier = Modifier.size(48.dp).semantics { contentDescription = I18n.t("settings.font_larger") },
+                            ) { Text("A", style = MaterialTheme.typography.headlineMedium) }
                         }
-                        Slider(value = fontSize.coerceIn(12f,40f), onValueChange = onFontSizeChange, valueRange = 12f..40f, enabled = manualTypography)
+                        Slider(
+                            value = layout.fontSize, valueRange = 12f..40f, enabled = manualTypography,
+                            onValueChange = { settings.updateLayout { copy(fontSize = it) } },
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = manualTypography) { fontPicker = true }, verticalAlignment = Alignment.CenterVertically) {
-                            Text(I18n.t("settings.chinese_font")); Spacer(Modifier.width(12.dp))
-                            Text(friendlyFontLabel(fontFamilyName), modifier = Modifier.weight(1f).padding(end = 8.dp), textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Icon(Icons.Default.ChevronRight, null)
-                        }
-                        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable {latinPicker=true},verticalAlignment=Alignment.CenterVertically){
-                            Text(I18n.t("settings.english_font"),Modifier.weight(1f));Text(if(latinFontFamilyName.isEmpty())I18n.t("fonts.follow_chinese")else friendlyFontLabel(latinFontFamilyName),color=MaterialTheme.colorScheme.onSurfaceVariant);Icon(Icons.Default.ChevronRight,null)
-                        }
-
+                        FontChoice(I18n.t("settings.chinese_font"), layout.fontFamily, manualTypography) { fontPicker = true }
+                        FontChoice(I18n.t("settings.english_font"), layout.latinFontFamily, true) { latinPicker = true }
                         if (!manualTypography) Text(I18n.t("settings.publisher_locked"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     SettingsGroup(I18n.t("settings.layout_style")) {
-                        SettingChoices(listOf(I18n.t("settings.layout_native"), I18n.t("settings.layout_mixed"), I18n.t("settings.layout_classic")), listOf("none", "mixed", "publisher").indexOf(cssPolicy)) { onCssPolicyChange(listOf("none", "mixed", "publisher")[it]) }
-                        Text(when(cssPolicy) { "none" -> I18n.t("settings.layout_native_desc"); "publisher" -> I18n.t("settings.layout_classic_desc_short"); else -> I18n.t("settings.layout_mixed_desc_short") }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val policies = listOf("none", "mixed", "publisher")
+                        SettingChoices(
+                            listOf(I18n.t("settings.layout_native"), I18n.t("settings.layout_mixed"), I18n.t("settings.layout_classic")),
+                            policies.indexOf(cssPolicy),
+                        ) { publication.updateCss(policies[it]) }
+                        val description = when (cssPolicy) {
+                            "none" -> I18n.t("settings.layout_native_desc")
+                            "publisher" -> I18n.t("settings.layout_classic_desc_short")
+                            else -> I18n.t("settings.layout_mixed_desc_short")
+                        }
+                        Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     SettingsGroup(I18n.t("settings.layout_group")) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -318,12 +131,23 @@ internal fun ReaderSettingsSheet(
                                 Text(I18n.t("settings.force_single_column"))
                                 Text(I18n.t("settings.force_single_column_desc"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Switch(checked = forceSingleColumn, onCheckedChange = onForceSingleColumnChange)
+                            Switch(checked = layout.forceSingleColumn, onCheckedChange = {
+                                settings.updateLayout { copy(forceSingleColumn = it) }
+                            })
                         }
-                        SettingValueSlider(I18n.t("settings.line_spacing"), "%.1f".format(I18n.locale, lineSpacing), lineSpacing, 1f..3f, manualTypography, onLineSpacingChange)
-                        SettingValueSlider(I18n.t("settings.para_spacing"), "%.1f".format(I18n.locale, paraSpacing), paraSpacing, 0f..2f, manualTypography, onParaSpacingChange)
-                        SettingValueSlider(I18n.t("settings.text_indent"), "$textIndent ${I18n.t("settings.chars")}", textIndent.toFloat(), 0f..4f, cssPolicy == "none") { onTextIndentChange(it.toInt()) }
-                        SettingValueSlider(I18n.t("settings.heading_scale"), "%.1f".format(I18n.locale, titleFontScale), titleFontScale, 1f..2.5f, cssPolicy == "none", onTitleFontScaleChange)
+                        SettingValueSlider(I18n.t("settings.line_spacing"), layout.lineSpacing, 1f..3f, manualTypography) {
+                            settings.updateLayout { copy(lineSpacing = it) }
+                        }
+                        SettingValueSlider(I18n.t("settings.para_spacing"), layout.paraSpacing, 0f..2f, manualTypography) {
+                            settings.updateLayout { copy(paraSpacing = it) }
+                        }
+                        SettingValueSlider(I18n.t("settings.text_indent"), layout.textIndent.toFloat(), 0f..4f,
+                            cssPolicy == "none", "${layout.textIndent} ${I18n.t("settings.chars")}") {
+                            settings.updateLayout { copy(textIndent = it.toInt()) }
+                        }
+                        SettingValueSlider(I18n.t("settings.heading_scale"), layout.titleFontScale, 1f..2.5f, cssPolicy == "none") {
+                            settings.updateLayout { copy(titleFontScale = it) }
+                        }
                     }
                     SettingsGroup("") {
                         Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable { more = true }, verticalAlignment = Alignment.CenterVertically) {
@@ -336,19 +160,116 @@ internal fun ReaderSettingsSheet(
             }
         }
     }
-    if(confirmReset) AlertDialog(
-        onDismissRequest={confirmReset=false},
-        title={Text(I18n.t("settings.reset_title"))},
-        text={Text(I18n.t("settings.reset_message"))},
-        confirmButton={TextButton(onClick={
-                        onFontSizeChange(18f); onFontFamilyChange("Sans"); onCssPolicyChange("mixed"); onScrollModeChange(false); onPageAnimationChange("Realistic"); onForceSingleColumnChange(false)
-                        onAppearanceChange(com.zhongbai233.epub.reader.model.ReadingAppearance()); onBgColorChange(0); onFontColorChange(0); onLineSpacingChange(1.5f); onParaSpacingChange(0.5f); onTextIndentChange(2); onTitleFontScaleChange(1.5f); onClearBackgroundImage()
-            confirmReset=false
-        }) {Text(I18n.t("settings.reset_confirm"))}},
-        dismissButton={TextButton(onClick={confirmReset=false}) {Text(I18n.t("common.cancel"))}},
+    if (confirmReset) AlertDialog(
+        onDismissRequest = { confirmReset = false },
+        title = { Text(I18n.t("settings.reset_title")) },
+        text = { Text(I18n.t("settings.reset_message")) },
+        confirmButton = {
+            TextButton(onClick = {
+                settings.resetDisplay()
+                publication.resetCss()
+                confirmReset = false
+            }) { Text(I18n.t("settings.reset_confirm")) }
+        },
+        dismissButton = { TextButton(onClick = { confirmReset = false }) { Text(I18n.t("common.cancel")) } },
     )
-    if(latinPicker) ReaderSettingFontPicker(latinFontFamilyName,systemFonts,onDismiss={latinPicker=false},onSelect=onLatinFontFamilyChange,latin=true)
-    if(fontPicker) ReaderSettingFontPicker(fontFamilyName, systemFonts, onDismiss = { fontPicker = false }, onSelect = onFontFamilyChange)
+    if (latinPicker) ReaderSettingFontPicker(
+        layout.latinFontFamily, appearance.fonts, onDismiss = { latinPicker = false }, latin = true,
+        onSelect = { settings.updateLayout { copy(latinFontFamily = it) } },
+    )
+    if (fontPicker) ReaderSettingFontPicker(
+        layout.fontFamily, appearance.fonts, onDismiss = { fontPicker = false },
+        onSelect = { settings.updateLayout { copy(fontFamily = it) } },
+    )
+}
+
+@Composable
+private fun FontChoice(label: String, name: String, enabled: Boolean, choose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, onClick = choose),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(label)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            if (name.isEmpty()) I18n.t("fonts.follow_chinese") else friendlyFontLabel(name),
+            modifier = Modifier.weight(1f).padding(end = 8.dp), textAlign = TextAlign.End,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Icon(Icons.Default.ChevronRight, null)
+    }
+}
+
+@Composable
+private fun MoreSettings(settings: ReaderSettings, publication: ReaderPublication, reset: () -> Unit) {
+    Text(I18n.t("settings.language"))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        I18n.availableLanguages.forEach { (code, label) ->
+            FilterChip(
+                selected = if (I18n.isAuto) code == "auto" else code == I18n.currentCode,
+                onClick = { settings.updateLanguage(code) },
+                label = { Text(label) },
+            )
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(I18n.t("settings.immersive_status_info"))
+            Text(I18n.t("settings.immersive_status_info_desc"), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = settings.showImmersiveStatus, onCheckedChange = settings::updateShowImmersiveStatus)
+    }
+    HorizontalDivider()
+    Text(I18n.t("services.title"), style = MaterialTheme.typography.titleMedium)
+    Text(I18n.t("services.notice"), style = MaterialTheme.typography.bodySmall)
+    var showProtocol by remember { mutableStateOf(false) }
+    TextButton(onClick = { showProtocol = !showProtocol }) { Text(I18n.t("services.json")) }
+    if (showProtocol) Text(I18n.t("services.protocol"), style = MaterialTheme.typography.bodySmall)
+    LookupFields(settings.translation, I18n.t("settings.translate_section"),
+        I18n.t("settings.translate_api_url"), I18n.t("settings.translate_api_key"))
+    LookupFields(settings.dictionary, I18n.t("settings.dictionary_section"),
+        I18n.t("settings.dictionary_api_url"), I18n.t("settings.dictionary_api_key"))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(I18n.t("settings.book_scripts"), modifier = Modifier.weight(1f))
+        Switch(checked = publication.scripts, onCheckedChange = publication::updateScripts)
+    }
+    Text(I18n.t("settings.book_scripts_desc"), style = MaterialTheme.typography.bodySmall)
+    TextButton(onClick = reset, modifier = Modifier.fillMaxWidth()) { Text(I18n.t("settings.reset_display")) }
+    Text(I18n.t("settings.reset_display_scope"), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun LookupFields(service: LookupService, title: String, urlLabel: String, keyLabel: String) {
+    var reveal by remember { mutableStateOf(false) }
+    Text(title, style = MaterialTheme.typography.labelLarge)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = service.provider == "openai", onClick = { service.updateProvider("openai") },
+            label = { Text(I18n.t("services.openai")) })
+        FilterChip(selected = service.provider == "json", onClick = { service.updateProvider("json") },
+            label = { Text(I18n.t("services.json")) })
+    }
+    if (service.provider == "openai") {
+        OutlinedTextField(
+            value = service.model, onValueChange = service::updateModel, label = { Text(I18n.t("services.model")) },
+            singleLine = true, modifier = Modifier.fillMaxWidth(), shape = ReaderGeometry.Shape,
+        )
+        Text(I18n.t("services.openai_hint"), style = MaterialTheme.typography.bodySmall)
+    }
+    OutlinedTextField(
+        value = service.url, onValueChange = service::updateUrl, label = { Text(urlLabel) },
+        singleLine = true, modifier = Modifier.fillMaxWidth(), shape = ReaderGeometry.Shape,
+    )
+    OutlinedTextField(
+        value = service.key, onValueChange = service::updateKey, label = { Text(keyLabel) },
+        singleLine = true, modifier = Modifier.fillMaxWidth(), shape = ReaderGeometry.Shape,
+        visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            IconButton(onClick = { reveal = !reveal }) {
+                Icon(if (reveal) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+            }
+        },
+        placeholder = { Text("sk-...") },
+    )
 }
 
 @Composable
@@ -369,17 +290,10 @@ private fun SettingChoices(labels: List<String>, selected: Int, onSelect: (Int)-
     } }
 }
 @Composable
-private fun ThemeChoice(label: String, paper: Color, selected: Boolean, modifier: Modifier, onClick: ()->Unit) {
-    Column(modifier.clickable(onClick=onClick),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.fillMaxWidth().height(66.dp).background(paper,RoundedCornerShape(10.dp)).border(if(selected) 2.dp else 1.dp,if(selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,RoundedCornerShape(10.dp)),contentAlignment=Alignment.Center) {
-            Text("Aa",style=MaterialTheme.typography.headlineSmall,fontFamily=FontFamily.Serif,color=if(paper.luminance()<0.45f) Color(0xFFE8E8E8) else Color(0xFF252525))
-            if(selected) Icon(Icons.Default.CheckCircle,null,tint=MaterialTheme.colorScheme.primary,modifier=Modifier.align(Alignment.BottomEnd).padding(4.dp).size(18.dp))
-        }
-        Text(label,style=MaterialTheme.typography.labelMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
-    }
-}
-@Composable
-private fun SettingValueSlider(title:String, label:String, value:Float, range:ClosedFloatingPointRange<Float>, enabled:Boolean, onChange:(Float)->Unit) {
+private fun SettingValueSlider(
+    title: String, value: Float, range: ClosedFloatingPointRange<Float>, enabled: Boolean,
+    label: String = "%.1f".format(I18n.locale, value), onChange: (Float) -> Unit,
+) {
     Column { Row(Modifier.fillMaxWidth()) { Text(title,style=MaterialTheme.typography.bodyMedium,modifier=Modifier.weight(1f)); Text(label,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant) }
         Slider(value=value.coerceIn(range.start,range.endInclusive),onValueChange=onChange,valueRange=range,enabled=enabled)
     }
@@ -447,64 +361,17 @@ private fun previewFontFamily(name: String, path: String? = null): FontFamily? =
         else -> path?.let { runCatching { FontFamily(Font(File(it))) }.getOrNull() }
     }
 
-@Composable
-private fun ColorEditorRow(
-    label: String,
-    color: Color,
-    onColorChange: (Color) -> Unit,
-) {
-    fun Color.channelR(): Float = red
-    fun Color.channelG(): Float = green
-    fun Color.channelB(): Float = blue
-
-    Text(label, style = MaterialTheme.typography.labelMedium)
-    Spacer(Modifier.height(6.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Box(
-            modifier =
-                Modifier.size(28.dp)
-                    .background(color, ReaderGeometry.Shape)
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, ReaderGeometry.Shape)
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Slider(
-                value = color.channelR(),
-                onValueChange = {
-                    onColorChange(Color(it, color.channelG(), color.channelB(), 1f))
-                },
-                valueRange = 0f..1f,
-            )
-            Slider(
-                value = color.channelG(),
-                onValueChange = {
-                    onColorChange(Color(color.channelR(), it, color.channelB(), 1f))
-                },
-                valueRange = 0f..1f,
-            )
-            Slider(
-                value = color.channelB(),
-                onValueChange = {
-                    onColorChange(Color(color.channelR(), color.channelG(), it, 1f))
-                },
-                valueRange = 0f..1f,
-            )
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderCorrectionSheet(
-    cscMode: String, cscThreshold: String,
-    onCscModeChange: (String) -> Unit, onCscThresholdChange: (String) -> Unit,
-    cscModelReady: Boolean, cscModelLoading: Boolean, onDownloadCscModel: () -> Unit,
-    contributionContent: @Composable () -> Unit,
+    corrections: ReaderCorrections,
+    contribute: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val cscMode = corrections.mode
+    val cscThreshold = corrections.threshold
+    val cscModelLoading = corrections.loading
+    val cscModelReady = corrections.ready
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val closeSheet = rememberReaderSheetDismiss(sheet, onDismiss)
     ModalBottomSheet(onDismissRequest=onDismiss, sheetState=sheet, sheetMaxWidth=560.dp) {
@@ -517,19 +384,22 @@ internal fun ReaderCorrectionSheet(
                 SettingsGroup(I18n.t("settings.csc_settings")) {
                     Text(I18n.t("settings.csc_mode"))
                     val modes=listOf("none","readonly","readwrite")
-                    SettingChoices(listOf("csc.mode_none","csc.mode_readonly","csc.mode_readwrite").map {I18n.t(it)},modes.indexOf(cscMode)) {onCscModeChange(modes[it])}
+                    SettingChoices(listOf("csc.mode_none","csc.mode_readonly","csc.mode_readwrite").map {I18n.t(it)},modes.indexOf(cscMode)) {corrections.updateMode(modes[it])}
                     if(cscMode!="none") {
                         Text(I18n.t("settings.csc_threshold"))
                         val thresholds=listOf("conservative","standard","aggressive")
-                        SettingChoices(listOf("csc.conservative","csc.standard","csc.aggressive").map {I18n.t(it)},thresholds.indexOf(cscThreshold)) {onCscThresholdChange(thresholds[it])}
+                        SettingChoices(listOf("csc.conservative","csc.standard","csc.aggressive").map {I18n.t(it)},thresholds.indexOf(cscThreshold)) {corrections.updateThreshold(thresholds[it])}
                         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                             if(cscModelLoading) CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp)
                             Text(I18n.t(if(cscModelReady) "csc.model_ready" else if(cscModelLoading) "csc.loading_model" else "csc.model_not_downloaded"),style=MaterialTheme.typography.bodySmall)
                         }
-                        if(!cscModelReady && !cscModelLoading) TextButton(onClick=onDownloadCscModel) {Text(I18n.t("csc.download_model"))}
+                        if(!cscModelReady && !cscModelLoading) TextButton(onClick=corrections::download) {Text(I18n.t("csc.download_model"))}
                     }
                 }
-                SettingsGroup(I18n.t("account.contribution")) {contributionContent()}
+                SettingsGroup(I18n.t("account.contribution")) {
+                    Text(I18n.t("account.contribution_hint"), style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { onDismiss(); contribute() }) { Text(I18n.t("csc.contribute_title")) }
+                }
             }
         }
     }

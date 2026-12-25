@@ -11,7 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::now_secs;
+use crate::{
+    cloud_progress::{IncomingPosition, VersionedProgress},
+    now_secs,
+};
 
 fn library_path(data_dir: &str) -> PathBuf {
     PathBuf::from(data_dir).join("library.json")
@@ -50,8 +53,15 @@ fn file_hash(path: &str) -> Option<String> {
     crate::file_hash(path).ok()
 }
 
-fn bytes_hash(data: &[u8]) -> String {
-    crate::bytes_hash(data)
+enum ImportSource<'a> {
+    File(&'a str, Option<&'a crate::epub::EpubBook>),
+    Bytes(&'a [u8]),
+}
+
+enum PositionEdit {
+    Local,
+    Restore,
+    Versioned(crate::cloud_progress::ProgressVersion),
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -62,6 +72,55 @@ pub struct Library {
     /// O(1) lookup: path → index in `books`. Rebuilt on load/mutation.
     #[serde(skip)]
     path_index: HashMap<String, usize>,
+}
+
+impl BookConfig {
+    fn matches_position(
+        &self,
+        entry: &BookEntry,
+        location: ReaderLocation,
+        title: Option<&str>,
+    ) -> bool {
+        entry.location() == location
+            && (self.last_chapter, self.last_block, self.last_char_offset)
+                == (location.chapter, location.block, location.char_offset)
+            && title.is_none_or(|t| entry.last_chapter_title.as_deref() == Some(t))
+    }
+
+    fn for_entry(data_dir: &str, entry: &BookEntry) -> Result<Self, String> {
+        Ok(
+            Library::load_book_config(data_dir, &entry.id)?.unwrap_or_else(|| Self {
+                created_at: now_secs(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    // Catalog edits own only these fields. Keep annotations, settings, clocks
+    // and the loaded snapshot used for field-level conflict resolution.
+    fn save_entry(&mut self, data_dir: &str, entry: &BookEntry) -> Result<(), String> {
+        if self.epub_path != entry.path {
+            self.epub_path.clone_from(&entry.path);
+            self.file_hash = None;
+            self.metadata = None;
+        }
+        if self.file_hash.is_none() {
+            self.file_hash = file_hash(&entry.path);
+        }
+        if self.metadata.is_none() {
+            self.metadata = crate::epub::EpubBook::read_metadata(&entry.path);
+        }
+        self.id.clone_from(&entry.id);
+        self.title.clone_from(&entry.title);
+        self.last_chapter = entry.last_chapter;
+        self.last_block = entry.last_block;
+        self.last_char_offset = entry.last_char_offset;
+        self.last_chapter_title
+            .clone_from(&entry.last_chapter_title);
+        self.last_opened = entry.last_opened;
+        self.updated_at = now_secs();
+        self.save(data_dir)
+    }
 }
 
 impl Library {
@@ -124,87 +183,52 @@ impl Library {
         chapter: usize,
         chapter_title: Option<String>,
     ) -> Result<BookEntry, String> {
-        let _access = access::lock(data_dir)?;
-        std::fs::create_dir_all(books_dir(data_dir))
-            .map_err(|e| format!("Cannot create storage: {e}"))?;
-        self.refresh_current(data_dir)?;
-        let now = now_secs();
+        self.register_book(
+            data_dir,
+            title,
+            ImportSource::File(&source_path, None),
+            chapter,
+            chapter_title,
+        )
+    }
 
-        let incoming_hash = file_hash(&source_path);
-        let existing_idx = self.find_by_path(&source_path).or_else(|| {
-            incoming_hash.as_ref().and_then(|h| {
-                self.books
-                    .iter()
-                    .position(|b| file_hash(&b.path).as_ref() == Some(h))
-            })
-        });
-
-        let mut id = existing_idx
-            .and_then(|idx| {
-                let existing = &self.books[idx];
-                if existing.id.is_empty() {
-                    derive_id_from_path(&existing.path)
-                } else {
-                    Some(existing.id.clone())
-                }
-            })
-            .or_else(|| {
-                derive_id_from_path(&source_path).filter(|id| {
-                    Path::new(&source_path) == epub_path_for(data_dir, id)
-                        && !self.books.iter().any(|entry| &entry.id == id)
-                })
-            })
-            .unwrap_or_else(generate_book_id);
-        if !is_uuid_like(&id) {
-            id = generate_book_id();
+    /// Validate new local EPUBs before publishing a catalog entry. Keep the
+    /// parsed archive for clients that immediately open the imported book.
+    pub fn import_epub(
+        &mut self,
+        root: &str,
+        source: &Path,
+        title: Option<String>,
+        chapter: usize,
+        chapter_title: Option<String>,
+    ) -> Result<(BookEntry, crate::epub::EpubBook), String> {
+        if source
+            .metadata()
+            .map_err(|_| "Cannot read selected book")?
+            .len()
+            > crate::cloud_sync::MAX_DOCUMENT_BYTES
+        {
+            return Err("Book exceeds 1 GiB".into());
         }
-
-        let managed_epub = epub_path_for(data_dir, &id);
-        let source = PathBuf::from(&source_path);
-        let managed_epub_str = managed_epub.to_string_lossy().to_string();
-
-        if source != managed_epub {
-            crate::storage::copy_file(&source, &managed_epub)?;
-        } else if !source.is_file() {
-            return Err("Cannot read selected book".into());
+        let book = crate::epub::EpubBook::open_cached(
+            source,
+            &Path::new(root).join(".cache/chapter-index"),
+        )?;
+        if book.chapters.is_empty() {
+            return Err("EPUB has no readable chapters".into());
         }
-
-        let final_path = if managed_epub.exists() {
-            managed_epub_str
-        } else {
-            source_path.clone()
-        };
-
-        if let Some(idx) = existing_idx {
-            let entry = &mut self.books[idx];
-            entry.id = id.clone();
-            if entry.title.trim().is_empty() {
-                entry.title = title;
-            }
-            entry.path = final_path;
-            if entry.last_chapter == chapter && chapter_title.is_some() {
-                entry.last_chapter_title = chapter_title;
-            }
-        } else {
-            self.books.push(BookEntry {
-                id,
-                title,
-                path: final_path,
-                last_chapter: chapter,
-                last_block: 0,
-                last_char_offset: 0,
-                last_chapter_title: chapter_title,
-                last_opened: 0,
-            });
-        }
-
-        let idx = self.books.len().saturating_sub(1);
-        let idx = existing_idx.unwrap_or(idx);
-        let entry = self.books[idx].clone();
-        self.write_book_config(data_dir, &entry, Some(now))?;
-        self.rebuild_index();
-        self.save_to(data_dir)?;
-        Ok(entry)
+        let chapter = chapter.min(book.chapters.len() - 1);
+        let source = source.to_str().ok_or("Invalid import path")?;
+        let entry = self.register_book(
+            root,
+            title
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| book.title.clone()),
+            ImportSource::File(source, Some(&book)),
+            chapter,
+            chapter_title.or_else(|| Some(book.chapters[chapter].title.clone())),
+        )?;
+        Ok((entry, book))
     }
 
     pub fn add_or_update_from_bytes(
@@ -215,62 +239,193 @@ impl Library {
         chapter: usize,
         chapter_title: Option<String>,
     ) -> Result<BookEntry, String> {
+        self.register_book(
+            data_dir,
+            title,
+            ImportSource::Bytes(bytes),
+            chapter,
+            chapter_title,
+        )
+    }
+
+    fn register_book(
+        &mut self,
+        data_dir: &str,
+        title: String,
+        source: ImportSource<'_>,
+        chapter: usize,
+        chapter_title: Option<String>,
+    ) -> Result<BookEntry, String> {
         let _access = access::lock(data_dir)?;
-        std::fs::create_dir_all(books_dir(data_dir))
-            .map_err(|e| format!("Cannot create storage: {e}"))?;
         self.refresh_current(data_dir)?;
-        let now = now_secs();
-        let incoming_hash = bytes_hash(bytes);
-
-        let existing_idx = self.books.iter().position(|b| {
-            file_hash(&b.path)
-                .map(|h| h == incoming_hash)
-                .unwrap_or(false)
+        let path = match source {
+            ImportSource::File(path, _) => Some(path),
+            ImportSource::Bytes(_) => None,
+        };
+        // Reopening a managed path needs no full-book scan. For an external
+        // import compare actual files, since cached hashes can be stale.
+        let existing = path.and_then(|p| self.find_by_path(p)).or_else(|| {
+            let hash = match source {
+                ImportSource::File(_, Some(book)) => book.indexed_hash()?.to_owned(),
+                ImportSource::File(path, None) => file_hash(path)?,
+                ImportSource::Bytes(bytes) => crate::bytes_hash(bytes),
+            };
+            let size = match source {
+                ImportSource::File(path, _) => std::fs::metadata(path).ok()?.len(),
+                ImportSource::Bytes(bytes) => bytes.len() as u64,
+            };
+            self.books.iter().position(|b| {
+                std::fs::metadata(&b.path).is_ok_and(|meta| meta.len() == size)
+                    && file_hash(&b.path).as_ref() == Some(&hash)
+            })
         });
-
-        let id = existing_idx
-            .and_then(|idx| {
-                let existing = &self.books[idx];
-                if existing.id.is_empty() {
-                    derive_id_from_path(&existing.path)
+        let id = existing
+            .and_then(|i| {
+                let book = &self.books[i];
+                if is_uuid_like(&book.id) {
+                    Some(book.id.clone())
                 } else {
-                    Some(existing.id.clone())
+                    derive_id_from_path(&book.path)
                 }
+            })
+            .or_else(|| {
+                let path = path?;
+                derive_id_from_path(path)
+                    .filter(|id| Path::new(path) == epub_path_for(data_dir, id))
+            })
+            .filter(|id| {
+                !self
+                    .books
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| Some(i) != existing && &b.id == id)
             })
             .unwrap_or_else(generate_book_id);
 
-        let managed_epub = epub_path_for(data_dir, &id);
-        crate::storage::replace(&managed_epub, bytes)?;
-
-        if let Some(idx) = existing_idx {
-            let entry = &mut self.books[idx];
-            entry.id = id.clone();
+        let managed = epub_path_for(data_dir, &id);
+        // Never replace the same file, or an identical managed copy already
+        // found by content. An active reader may still hold that archive.
+        let same_path = path.is_some_and(|p| Path::new(p) == managed);
+        let duplicate = existing.is_some_and(|i| Path::new(&self.books[i].path) == managed);
+        if same_path || duplicate {
+            if !managed.is_file() {
+                return Err("Cannot read selected book".into());
+            }
+        } else {
+            match source {
+                ImportSource::File(path, parsed) => {
+                    let new_file = !managed.exists();
+                    crate::storage::copy_file(Path::new(path), &managed)?;
+                    if let Some(book) = parsed {
+                        let hash = crate::file_hash(&managed.to_string_lossy());
+                        if !hash.is_ok_and(|value| Some(value.as_str()) == book.indexed_hash()) {
+                            if new_file {
+                                let _ = std::fs::remove_file(&managed);
+                            }
+                            return Err("Copied EPUB differs from validated source".into());
+                        }
+                    }
+                }
+                ImportSource::Bytes(bytes) => crate::storage::replace(&managed, bytes)?,
+            }
+        }
+        if let ImportSource::File(_, Some(book)) = source {
+            if !same_path {
+                book.relocate_source(&managed)?;
+            }
+        }
+        let path = managed.to_string_lossy().into_owned();
+        let entry = if let Some(i) = existing {
+            let mut entry = self.books[i].clone();
+            entry.id = id;
+            entry.path = path;
             if entry.title.trim().is_empty() {
                 entry.title = title;
             }
-            entry.path = managed_epub.to_string_lossy().to_string();
             if entry.last_chapter == chapter && chapter_title.is_some() {
                 entry.last_chapter_title = chapter_title;
             }
+            entry
         } else {
-            self.books.push(BookEntry {
+            BookEntry {
                 id,
                 title,
-                path: managed_epub.to_string_lossy().to_string(),
+                path,
                 last_chapter: chapter,
                 last_block: 0,
                 last_char_offset: 0,
                 last_chapter_title: chapter_title,
                 last_opened: 0,
-            });
+            }
+        };
+        self.write_book_config(data_dir, &entry)?;
+        if let Some(i) = existing {
+            self.books[i] = entry.clone();
+        } else {
+            self.books.push(entry.clone());
         }
-
-        let idx = self.books.len().saturating_sub(1);
-        let idx = existing_idx.unwrap_or(idx);
-        let entry = self.books[idx].clone();
-        self.write_book_config(data_dir, &entry, Some(now))?;
         self.rebuild_index();
         self.save_to(data_dir)?;
+        Ok(entry)
+    }
+
+    /// Publish a verified private download on the same volume. Check for a
+    /// concurrent import before assigning a fresh managed identity. Never
+    /// move an external user-selected file here.
+    #[cfg(feature = "github-sync")]
+    pub(crate) fn publish_download(
+        &mut self,
+        root: &str,
+        staged: &Path,
+        info: &crate::cloud_sync::CloudBook,
+        metadata: Option<crate::epub::EpubMetadata>,
+    ) -> Result<BookEntry, String> {
+        let _lease = access::lock(root)?;
+        let mut current = Self::read_snapshot(root)?;
+        for entry in &current.books {
+            if std::fs::metadata(&entry.path).is_ok_and(|m| m.len() == info.size)
+                && file_hash(&entry.path).as_ref() == Some(&info.hash)
+            {
+                let existing = entry.clone();
+                *self = current;
+                return Ok(existing);
+            }
+        }
+        let id = generate_book_id();
+        let managed = epub_path_for(root, &id);
+        let entry = BookEntry {
+            id,
+            title: info.title.clone(),
+            path: managed.to_string_lossy().into_owned(),
+            last_chapter: 0,
+            last_block: 0,
+            last_char_offset: 0,
+            last_chapter_title: None,
+            last_opened: 0,
+        };
+        let mut config = BookConfig {
+            created_at: now_secs(),
+            epub_path: entry.path.clone(),
+            file_hash: Some(info.hash.clone()),
+            metadata,
+            ..Default::default()
+        };
+        let config_path = config_path_for(root, &entry.id);
+        if managed.exists() || config_path.exists() {
+            return Err("Download destination already exists".into());
+        }
+        std::fs::rename(staged, &managed).map_err(|_| "Cannot install staged download")?;
+        current.books.push(entry.clone());
+        current.rebuild_index();
+        if let Err(error) = config
+            .save_entry(root, &entry)
+            .and_then(|_| current.save_to(root))
+        {
+            let _ = std::fs::remove_file(config_path);
+            let _ = std::fs::remove_file(managed);
+            return Err(error);
+        }
+        *self = current;
         Ok(entry)
     }
 
@@ -301,7 +456,7 @@ impl Library {
         let _access = access::lock(data_dir)?;
         self.refresh_current(data_dir)?;
         if !self.books.iter().any(|e| e.id == entry.id) {
-            self.write_book_config(data_dir, &entry, None)?;
+            self.write_book_config(data_dir, &entry)?;
             self.books.push(entry);
         }
         self.rebuild_index();
@@ -359,7 +514,7 @@ impl Library {
         let result = (|| {
             crate::storage::save(&config_path, &config)?;
             if let Err(e) = renamed.save_to(data_dir) {
-                let _ = write_rename_file(&config_path, &old_config);
+                let _ = crate::storage::replace(&config_path, &old_config);
                 return Err(e.to_string());
             }
             Ok(())
@@ -469,7 +624,7 @@ impl Library {
                     last_opened: 0,
                 };
                 next.books.push(entry.clone());
-                next.write_book_config(data_dir, &entry, None)?;
+                next.write_book_config(data_dir, &entry)?;
                 check()?;
                 let cfg = Self::read_book_config(data_dir, &entry.id)
                     .ok_or("Cannot save received book configuration")?;
@@ -517,9 +672,7 @@ impl Library {
         chapter: usize,
         chapter_title: Option<String>,
     ) -> Result<(), String> {
-        let _access = access::lock(data_dir)?;
-        self.update_position(data_dir, path, chapter, chapter_title, 0, 0)?;
-        Ok(())
+        self.update_position(data_dir, path, chapter, chapter_title, 0, 0)
     }
 
     pub fn update_position(
@@ -531,32 +684,18 @@ impl Library {
         block: usize,
         char_offset: usize,
     ) -> Result<(), String> {
-        let _access = access::lock(data_dir)?;
-        self.refresh_current(data_dir)?;
-        let changed = self.find_by_path(path).is_some_and(|i| {
-            let e = &self.books[i];
-            (e.last_chapter, e.last_block, e.last_char_offset) != (chapter, block, char_offset)
-        });
-        let edited_ms = crate::now_millis();
-        if changed {
-            if let Some(idx) = self.find_by_path(path) {
-                self.books[idx].last_opened = self.books[idx].last_opened.max(edited_ms);
-            }
-        }
-        self.apply_current_position(
+        self.commit_position(
             data_dir,
             path,
-            chapter,
+            ReaderLocation {
+                chapter,
+                block,
+                char_offset,
+            },
             chapter_title,
-            block,
-            char_offset,
-            changed.then(|| crate::cloud_progress::ProgressVersion {
-                modified_ms: edited_ms,
-                device: String::new(),
-                legacy: false,
-            }),
-        )?;
-        Ok(())
+            PositionEdit::Local,
+        )
+        .map(|_| ())
     }
 
     /// Applying a locator from another device must not create a reading event.
@@ -569,18 +708,20 @@ impl Library {
         block: usize,
         char_offset: usize,
     ) -> Result<(), String> {
-        let _access = access::lock(data_dir)?;
-        self.refresh_current(data_dir)?;
-        self.apply_current_position(
+        self.commit_position(
             data_dir,
             path,
-            chapter,
+            ReaderLocation {
+                chapter,
+                block,
+                char_offset,
+            },
             chapter_title,
-            block,
-            char_offset,
-            None,
+            PositionEdit::Restore,
         )
+        .map(|_| ())
     }
+
     /// Apply a selected reading edit with its captured clock, never a sync/save clock.
     /// Late queued edits cannot replace a newer persisted locator revision.
     #[allow(clippy::too_many_arguments)]
@@ -594,23 +735,21 @@ impl Library {
         char_offset: usize,
         modified_ms: u64,
     ) -> Result<bool, String> {
-        let record = crate::cloud_progress::VersionedProgress {
-            progress: crate::sharing::ProgressEntry {
-                book_hash: String::new(),
-                title: String::new(),
+        self.commit_position(
+            data_dir,
+            path,
+            ReaderLocation {
                 chapter,
                 block,
                 char_offset,
-                chapter_title,
-                timestamp: modified_ms / 1000,
             },
-            version: crate::cloud_progress::ProgressVersion {
+            chapter_title,
+            PositionEdit::Versioned(crate::cloud_progress::ProgressVersion {
                 modified_ms,
                 device: String::new(),
                 legacy: false,
-            },
-        };
-        self.apply_versioned_position(data_dir, path, &record)
+            }),
+        )
     }
 
     /// Publish a selected edit without changing its original author or precision.
@@ -621,75 +760,155 @@ impl Library {
         path: &str,
         record: &crate::cloud_progress::VersionedProgress,
     ) -> Result<bool, String> {
-        let _access = access::lock(data_dir)?;
-        self.refresh_current(data_dir)?;
-        let Some(index) = self.find_by_path(path) else {
-            return Ok(false);
-        };
-        let stored = Self::load_book_config(data_dir, &self.books[index].id)?;
-        if stored
-            .as_ref()
-            .and_then(BookConfig::reading_version)
-            .is_some_and(|version| version > record.version)
-        {
-            return Ok(false);
-        }
-        let p = &record.progress;
-        let entry = &self.books[index];
-        if stored.as_ref().is_some_and(|config| {
-            config.reading_version().as_ref() == Some(&record.version)
-                && (
-                    config.last_chapter,
-                    config.last_block,
-                    config.last_char_offset,
-                ) == (p.chapter, p.block, p.char_offset)
-        }) && (entry.last_chapter, entry.last_block, entry.last_char_offset)
-            == (p.chapter, p.block, p.char_offset)
-            && p.chapter_title
-                .as_ref()
-                .is_none_or(|title| entry.last_chapter_title.as_ref() == Some(title))
-        {
-            return Ok(true);
-        }
-        self.books[index].last_opened = self.books[index]
-            .last_opened
-            .max(record.version.modified_ms);
-        self.apply_current_position(
+        self.commit_position(
             data_dir,
             path,
-            p.chapter,
-            p.chapter_title.clone(),
-            p.block,
-            p.char_offset,
-            Some(record.version.clone()),
-        )?;
-        Ok(true)
+            record.progress.location(),
+            record.progress.chapter_title.clone(),
+            PositionEdit::Versioned(record.version.clone()),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_current_position(
+    /// Check the content identity while validating a moved position. Decode
+    /// outside the library lease, then decide movement against the live catalog.
+    pub fn apply_incoming(
+        &mut self,
+        root: &str,
+        path: &str,
+        record: &VersionedProgress,
+    ) -> Result<IncomingPosition, String> {
+        use IncomingPosition::*;
+        let location = record.progress.location();
+        let mut validated = false;
+        loop {
+            let lease = access::lock(root)?;
+            self.refresh_current(root)?;
+            let Some(index) = self.find_by_path(path) else {
+                return Ok(Superseded);
+            };
+            let changed = self.books[index].location() != location;
+            if changed && !validated {
+                drop(lease);
+                let cache = Path::new(root).join(".cache/chapter-index");
+                if !crate::epub::EpubBook::open_cached(path, &cache).is_ok_and(|book| {
+                    book.indexed_hash() == Some(record.progress.book_hash.as_str())
+                        && crate::cloud_progress::validate_position(&book, &record.progress)
+                }) {
+                    return Ok(Invalid);
+                }
+                validated = true;
+                continue;
+            }
+            if !self.write_position(
+                root,
+                index,
+                location,
+                record.progress.chapter_title.clone(),
+                PositionEdit::Versioned(record.version.clone()),
+            )? {
+                return Ok(Superseded);
+            }
+            return Ok(if changed { Moved } else { Unchanged });
+        }
+    }
+
+    /// A GitHub snapshot includes the entire shelf, including untouched books.
+    /// Skip only exact persisted matches. Every actual change still goes through
+    /// apply_incoming, which refreshes membership and versions under the lease.
+    #[cfg(feature = "github-sync")]
+    pub(crate) fn position_already_saved(
+        &self,
+        root: &str,
+        path: &str,
+        record: &VersionedProgress,
+    ) -> bool {
+        let Some(index) = self.find_by_path(path) else {
+            return false;
+        };
+        let entry = &self.books[index];
+        let p = &record.progress;
+        if entry.location() != p.location() {
+            return false;
+        }
+        let Some(config) = Self::read_book_config(root, &entry.id) else {
+            return false;
+        };
+        config.file_hash.as_ref() == Some(&p.book_hash)
+            && config.matches_position(entry, p.location(), p.chapter_title.as_deref())
+            && match config.reading_version() {
+                Some(version) => version == record.version,
+                None => {
+                    record.version.legacy
+                        && record.version.modified_ms == 0
+                        && p.location() == ReaderLocation::default()
+                }
+            }
+    }
+
+    fn commit_position(
         &mut self,
         data_dir: &str,
         path: &str,
-        chapter: usize,
-        chapter_title: Option<String>,
-        block: usize,
-        char_offset: usize,
-        version: Option<crate::cloud_progress::ProgressVersion>,
-    ) -> Result<(), String> {
-        if let Some(idx) = self.find_by_path(path) {
-            let entry = &mut self.books[idx];
-            entry.last_chapter = chapter;
-            entry.last_block = block;
-            entry.last_char_offset = char_offset;
-            if chapter_title.is_some() {
-                entry.last_chapter_title = chapter_title;
+        location: ReaderLocation,
+        title: Option<String>,
+        edit: PositionEdit,
+    ) -> Result<bool, String> {
+        let _access = access::lock(data_dir)?;
+        self.refresh_current(data_dir)?;
+        let Some(i) = self.find_by_path(path) else {
+            return Ok(false);
+        };
+        self.write_position(data_dir, i, location, title, edit)
+    }
+
+    // Caller owns the catalog lease and resolves the index after refreshing it.
+    fn write_position(
+        &mut self,
+        data_dir: &str,
+        i: usize,
+        location: ReaderLocation,
+        title: Option<String>,
+        edit: PositionEdit,
+    ) -> Result<bool, String> {
+        let mut entry = self.books[i].clone();
+        let mut cfg = BookConfig::for_entry(data_dir, &entry)?;
+        let version = match edit {
+            PositionEdit::Local if entry.location() != location => {
+                Some(crate::cloud_progress::ProgressVersion {
+                    modified_ms: crate::now_millis(),
+                    device: String::new(),
+                    legacy: false,
+                })
             }
-            let entry_snapshot = entry.clone();
-            self.write_book_config_with_clock(data_dir, &entry_snapshot, None, version)?;
-            self.save_to(data_dir)?;
+            PositionEdit::Local | PositionEdit::Restore => None,
+            PositionEdit::Versioned(version) => {
+                let saved = cfg.reading_version();
+                if saved.as_ref().is_some_and(|v| v > &version) {
+                    return Ok(false);
+                }
+                if saved.as_ref() == Some(&version)
+                    && cfg.matches_position(&entry, location, title.as_deref())
+                {
+                    return Ok(true);
+                }
+                Some(version)
+            }
+        };
+        if let Some(v) = version {
+            entry.last_opened = entry.last_opened.max(v.modified_ms);
+            cfg.position_modified_ms = v.modified_ms;
+            cfg.position_version = Some(v);
         }
-        Ok(())
+        if title.is_some() || entry.last_chapter != location.chapter {
+            entry.last_chapter_title = title;
+        }
+        entry.last_chapter = location.chapter;
+        entry.last_block = location.block;
+        entry.last_char_offset = location.char_offset;
+        cfg.save_entry(data_dir, &entry)?;
+        self.books[i] = entry;
+        self.save_to(data_dir)?;
+        Ok(true)
     }
 
     /// The caller supplies the originating reading time, never the sync time.
@@ -706,7 +925,7 @@ impl Library {
                 return Ok(());
             }
             self.books[idx].last_opened = at_ms;
-            self.write_book_config(data_dir, &self.books[idx], None)?;
+            self.write_book_config(data_dir, &self.books[idx])?;
             self.save_to(data_dir)?;
         }
         Ok(())
@@ -725,7 +944,7 @@ impl Library {
             if let Some(idx) = self.find_by_path(path) {
                 if self.books[idx].last_opened < *at {
                     self.books[idx].last_opened = *at;
-                    self.write_book_config(data_dir, &self.books[idx], None)?;
+                    self.write_book_config(data_dir, &self.books[idx])?;
                     changed = true;
                 }
             }
@@ -818,7 +1037,7 @@ impl Library {
                 || original.last_opened != entry.last_opened
                 || !config_path_for(data_dir, &entry.id).exists()
             {
-                self.write_book_config(data_dir, &entry, None)?;
+                self.write_book_config(data_dir, &entry)?;
             }
             migrated.push(entry);
         }
@@ -830,103 +1049,8 @@ impl Library {
         Ok(())
     }
 
-    fn write_book_config(
-        &self,
-        data_dir: &str,
-        entry: &BookEntry,
-        created_at_hint: Option<u64>,
-    ) -> Result<(), String> {
-        self.write_book_config_with_clock(data_dir, entry, created_at_hint, None)
-    }
-    fn write_book_config_with_clock(
-        &self,
-        data_dir: &str,
-        entry: &BookEntry,
-        created_at_hint: Option<u64>,
-        version: Option<crate::cloud_progress::ProgressVersion>,
-    ) -> Result<(), String> {
-        std::fs::create_dir_all(books_dir(data_dir))
-            .map_err(|e| format!("Cannot create storage: {e}"))?;
-
-        let existing = Self::load_book_config(data_dir, &entry.id)?;
-
-        let created_at = existing
-            .as_ref()
-            .map(|c| c.created_at)
-            .or(created_at_hint)
-            .unwrap_or_else(now_secs);
-        let settings = existing
-            .as_ref()
-            .map(|c| c.settings.clone())
-            .unwrap_or_default();
-
-        // Reuse cached metadata/hash if the epub path hasn't changed
-        let (cached_metadata, cached_hash) = existing
-            .as_ref()
-            .filter(|c| c.epub_path == entry.path)
-            .map(|c| (c.metadata.clone(), c.file_hash.clone()))
-            .unwrap_or((None, None));
-
-        let file_hash = cached_hash.or_else(|| file_hash(&entry.path));
-        let metadata =
-            cached_metadata.or_else(|| crate::epub::EpubBook::read_metadata(&entry.path));
-
-        // Preserve annotation data from existing config
-        let bookmarks = existing
-            .as_ref()
-            .map(|c| c.bookmarks.clone())
-            .unwrap_or_default();
-        let highlights = existing
-            .as_ref()
-            .map(|c| c.highlights.clone())
-            .unwrap_or_default();
-        let notes = existing
-            .as_ref()
-            .map(|c| c.notes.clone())
-            .unwrap_or_default();
-        let corrections = existing
-            .as_ref()
-            .map(|c| c.corrections.clone())
-            .unwrap_or_default();
-        let reading_stats = existing.as_ref().and_then(|c| c.reading_stats.clone());
-
-        let mut cfg = BookConfig {
-            annotation_state: existing
-                .as_ref()
-                .map(|c| c.annotation_state.clone())
-                .unwrap_or_default(),
-            persisted: existing.as_ref().and_then(|c| c.persisted.clone()),
-            id: entry.id.clone(),
-            title: entry.title.clone(),
-            epub_path: entry.path.clone(),
-            last_chapter: entry.last_chapter,
-            last_block: entry.last_block,
-            last_char_offset: entry.last_char_offset,
-            last_chapter_title: entry.last_chapter_title.clone(),
-            last_opened: entry.last_opened,
-            position_modified_ms: version.as_ref().map(|v| v.modified_ms).unwrap_or_else(|| {
-                existing
-                    .as_ref()
-                    .map_or(0, |config| config.position_modified_ms)
-            }),
-            position_version: version
-                .or_else(|| existing.as_ref().and_then(|c| c.position_version.clone())),
-            created_at,
-            updated_at: now_secs(),
-            settings,
-            file_hash,
-            metadata,
-            bookmarks,
-            highlights,
-            notes,
-            corrections,
-            reading_stats,
-            last_contribute_prompt_count: existing
-                .as_ref()
-                .map_or(0, |c| c.last_contribute_prompt_count),
-        };
-
-        cfg.save(data_dir)
+    fn write_book_config(&self, data_dir: &str, entry: &BookEntry) -> Result<(), String> {
+        BookConfig::for_entry(data_dir, entry)?.save_entry(data_dir, entry)
     }
 
     fn remove_entry_files(&self, data_dir: &str, entry: &BookEntry) {
@@ -953,10 +1077,6 @@ impl Library {
             }
         }
     }
-}
-
-fn write_rename_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    crate::storage::replace(path, data)
 }
 
 #[cfg(test)]
@@ -1026,6 +1146,35 @@ mod tests {
     }
 
     #[test]
+    fn validated_import_preserves_the_managed_file_and_rebinds_lazy_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let mut library = Library::default();
+        let source = dir.path().join("selected.epub");
+        std::fs::write(&source, b"not a book").unwrap();
+        assert!(library.import_epub(root, &source, None, 0, None).is_err());
+        assert!(Library::load_from(root).unwrap().books.is_empty());
+        std::fs::write(
+            &source,
+            include_bytes!("../../tests/fixtures/native-typography.epub"),
+        )
+        .unwrap();
+        let (entry, _) = library
+            .import_epub(root, &source, Some("Renamed".into()), 0, None)
+            .unwrap();
+        library
+            .update_position(root, &entry.path, 0, None, 1, 2)
+            .unwrap();
+        let (same, book) = library.import_epub(root, &source, None, 0, None).unwrap();
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(same.id, entry.id);
+        assert_eq!(same.title, "Renamed");
+        assert_eq!((same.last_block, same.last_char_offset), (1, 2));
+        assert_eq!(library.books.len(), 1);
+        assert!(!book.chapter(0).unwrap().blocks.is_empty());
+    }
+
+    #[test]
     fn external_uuid_filename_cannot_overwrite_another_owned_book() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap();
@@ -1083,6 +1232,24 @@ mod tests {
     }
 
     #[test]
+    fn byte_import_repairs_an_invalid_catalog_id_before_writing_owned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let mut library = Library::load_from(root).unwrap();
+        let original = add_snapshot_book(&mut library, root, "alpha");
+        let victim = dir.path().join("outside.epub");
+        std::fs::write(&victim, b"other").unwrap();
+        library.books[0].id = "../outside".into();
+        library.save_to(root).unwrap();
+        let entry = library
+            .add_or_update_from_bytes(root, "again".into(), b"alpha", 0, None)
+            .unwrap();
+        assert_eq!(entry.id, original.id);
+        assert_eq!(std::fs::read(victim).unwrap(), b"other");
+        assert_eq!(library.books.len(), 1);
+    }
+
+    #[test]
     fn unrecoverable_catalog_refuses_import_without_writing_owned_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap();
@@ -1094,7 +1261,10 @@ mod tests {
             .is_err());
         assert!(library.books.is_empty());
         assert_eq!(std::fs::read(library_path(root)).unwrap(), b"damaged");
-        assert_eq!(std::fs::read_dir(books_dir(root)).unwrap().count(), 0);
+        assert!(
+            !books_dir(root).exists()
+                || std::fs::read_dir(books_dir(root)).unwrap().next().is_none()
+        );
     }
 
     #[test]

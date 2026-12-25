@@ -49,7 +49,10 @@ extension UIColor {
 }
 
 struct ReadingWorkspace: View {
-    @Namespace private var chromeGlass
+    @Environment(\.scenePhase) private var phase
+    @AppStorage(ReadingIntroduction.storageKey) private var introductionSeen = false
+    @State private var introducing = false
+    @State private var chrome = ReadingChrome()
     @EnvironmentObject private var appearanceLink: AppearanceCoordinator
     @ObservedObject private var readerI18n = ReaderI18n.shared
     let book: PreviewBook
@@ -63,24 +66,18 @@ struct ReadingWorkspace: View {
     @StateObject private var annotations: ReadingAnnotations
     @StateObject private var model: ChineseCorrection
     @StateObject private var speech: ReadingSpeech
+    @StateObject private var floating = FloatingReader()
+    @State private var floatingMenu = false
     @StateObject private var activity: ReadingActivity
     @State private var passage: SelectedPassage?
     @State private var prepared = false
     @State private var annotationsReady = false
     @State private var viewport = ReaderWindowViewport()
-    @AppStorage("preview.readingStyle") private var readingMode = "paging"
-    @AppStorage("preview.pageAnimation") private var pageAnimation = "curl"
-    @AppStorage("preview.cssPolicy") private var cssPolicy = "mixed"
-    @AppStorage("preview.scriptsEnabled") private var scriptsEnabled = true
-    @AppStorage("preview.showImmersiveStatus") private var showImmersiveStatus = true
+    private var display = ReaderDisplaySettings()
     @State private var statusInfo: ReadingStatusInfo?
-    @AppStorage(ReadingIntroduction.storageKey) private var introductionSeen = false
-    @State private var introductionPresented = false
-    @State private var nativeStyles: [Int:[NativeStyle]] = [:]
-    @State private var nativeEvents: [Int:[Int]] = [:]
-    @State private var nativeRevision = 0
+    @StateObject private var native: ReaderNativeStyles
     @State private var publicationNote: NativeNote?
-    @State private var publicationLinkTask: Task<Void,Never>?
+    @State private var publicationTask: Task<Void,Never>?
     init(book: PreviewBook, library: PreviewLibrary, account: GitHubAccount, openSync: @escaping () -> Void = {}, close: @escaping () -> Void = {}, ready: @escaping () -> Void = {}, paperChanged: @escaping (UIColor) -> Void = { _ in }, contentVisible: Bool = true) {
         ReadingIntroduction.prepare()
         ReaderFontPicker.migrateLegacySettings()
@@ -89,237 +86,126 @@ struct ReadingWorkspace: View {
         _current = State(initialValue: library.anchors[book.id] ?? book.entry.anchor)
         self.contentVisible = contentVisible
         self.account = account
-        _jumpHistory = State(initialValue: library.jumpHistory(for: book.id))
+        _navigation = StateObject(wrappedValue: ReadingNavigation(history: library.jumpHistory(for: book.id)))
         self.book = book; self.library = library; self.openSync = openSync; self.close = close; self.ready = ready; self.paperChanged = paperChanged
+        _native = StateObject(wrappedValue: ReaderNativeStyles(book: book, client: library.client))
         _annotations = StateObject(wrappedValue: ReadingAnnotations(library: library, book: book))
         _model = StateObject(wrappedValue: ChineseCorrection(root: library.client.root))
         _speech = StateObject(wrappedValue: ReadingSpeech(book: book))
         _activity = StateObject(wrappedValue: ReadingActivity(library: library, id: book.id))
     }
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @AppStorage("preview.fontSize") private var fontSize = 18.0
-    @AppStorage("preview.lineHeight") private var lineHeight = 1.65
-    // Preserve the old key for the Chinese font during the split.
-    @AppStorage("preview.fontName") private var fontName = "PingFangSC-Regular"
-    @AppStorage("preview.latinFontName") private var latinFontName = "Helvetica"
-    @AppStorage("preview.theme") private var theme = "paper"
-    @AppStorage(ReadingAppearance.storageKey) private var appearanceJSON = ""
-    private var appearance: ReadingAppearance { ReadingAppearance.decode(appearanceJSON) }
-    private var appearanceDark: Bool { appearanceLink.readingDark }
-    private var chromeInk: UIColor { appearanceLink.appDark ? UIColor(white: 0.9, alpha: 1) : UIColor(hex: "252525") }
-    private var appearanceBinding: Binding<ReadingAppearance> { Binding(get: { appearance }, set: { appearanceJSON = $0.encoded }) }
-    @State private var tools = true
-    @State private var panel: String?
-    @State private var quickMenuOpen = false
-    @State private var panelDetent: PresentationDetent = .medium
     @State private var current = ReadingAnchor(chapter: 0)
     @State private var position = ""
-    @State private var jump: ReadingAnchor?
-    @State private var jumpingID = 0
-    @State private var jumpHistory = ReadingJumpHistory()
-    @State private var jumpOrigins: [Int: ReadingReturnPoint] = [:]
-    @State private var remoteJumps = Set<Int>()
-    @State private var returningJumps = Set<Int>()
-    @State private var returnExpanded = false
-    @State private var navigationPreparation: Task<Void,Never>?
-    @State private var preparingNavigationToken: Int?
-    @State private var navigationClosed = false
+    @StateObject private var navigation: ReadingNavigation
+
     private func navigate(to target: ReadingAnchor, remote: Bool = false, returning: Bool = false) {
-        guard book.chapters.indices.contains(target.chapter), target != current, remote || jumpOrigins.isEmpty else { return }
-        activity.touch(); speech.detach(); jump = nil
-        if let obsolete = preparingNavigationToken {
-            jumpOrigins.removeValue(forKey: obsolete); remoteJumps.remove(obsolete); returningJumps.remove(obsolete)
+        guard book.chapters.indices.contains(target.chapter) else { return }
+        let origin = ReadingReturnPoint(anchor: current, chapterTitle: book.chapters[safe: current.chapter]?.title ?? "",
+                                        pageLabel: position)
+        guard let request = navigation.begin(to: target, from: origin, remote: remote, returning: returning) else {
+            if returning && target == current { library.saveJumpHistory(navigation.history, for: book.id) }
+            return
         }
-        preparingNavigationToken = nil
-        jumpingID += 1
-        if jumpOrigins.count > 16 { jumpOrigins.removeAll(); remoteJumps.removeAll(); returningJumps.removeAll() }
-        jumpOrigins[jumpingID] = ReadingReturnPoint(anchor: current,
-            chapterTitle: book.chapters.indices.contains(current.chapter) ? book.chapters[current.chapter].title : "",
-            pageLabel: position)
-        if remote { remoteJumps.insert(jumpingID) }
-        if returning { returningJumps.insert(jumpingID) }
-        panel = nil
-        navigationPreparation?.cancel()
-        let token = jumpingID
-        if nativeStyles[target.chapter] != nil { jump = target; return }
-        let client = library.client, id = book.id, policy = cssPolicy, enabled = scriptsEnabled, events = nativeEvents[target.chapter] ?? []
-        preparingNavigationToken = token
-        navigationPreparation = Task {
-            do {
-                let prepared = try await Task.detached {
-                    _ = try book.chapter(at: target.chapter)
-                    return try client.call("native_presentation", ["id": id, "chapter": target.chapter, "policy": policy, "scripts": enabled, "events": events.map {["node": $0]}], as: NativePresentation.self)
-                }.value
-                guard !Task.isCancelled, jumpOrigins[token] != nil else { return }
-                preparingNavigationToken = nil
-                nativeStyles[target.chapter] = prepared.styles; nativeRevision += 1
-                jump = target
-            } catch {
-                guard !Task.isCancelled else { return }
-                preparingNavigationToken = nil
-                jumpOrigins.removeValue(forKey: token); remoteJumps.remove(token); returningJumps.remove(token)
-                library.fail(error, title: L("reader.error_open_failed"))
-            }
+        activity.touch()
+        publicationTask?.cancel()
+        speech.detach()
+        chrome.panel = nil
+        native.configure(display.policy)
+        if native.isReady(target.chapter) {
+            navigation.present(request)
+            return
+        }
+        navigation.prepare(request) {
+            try await native.prepare(target.chapter)
+        } failed: { error in
+            library.fail(error, title: L("reader.error_open_failed"))
         }
     }
+
     private func completedNavigation(_ anchor: ReadingAnchor, _ token: Int) {
-        guard !navigationClosed, let origin = jumpOrigins.removeValue(forKey: token) else { return }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-            if returningJumps.remove(token) != nil { _ = jumpHistory.pop() }
-            else { jumpHistory.record(origin, target: anchor) }
-        }
-        library.saveJumpHistory(jumpHistory, for: book.id)
-        let remote = remoteJumps.remove(token) != nil
+        guard let request = navigation.complete(anchor, id: token, reduceMotion: reduceMotion) else { return }
+        library.saveJumpHistory(navigation.history, for: book.id)
         current = anchor
-        if remote { library.anchors[book.id] = anchor }
+        if request.remote { library.anchors[book.id] = anchor }
         else { library.save(anchor, for: book) }
-        withAnimation(.easeInOut(duration: 0.2)) { returnExpanded = true }
-        Task {
-            try? await Task.sleep(for: .seconds(3))
-            if jumpingID == token { withAnimation(.easeInOut(duration: 0.2)) { returnExpanded = false } }
+    }
+
+    private var options: ReaderOptions {
+        display.options(dark: appearanceLink.readingDark, reduceMotion: reduceMotion, nativeRevision: native.revision)
+    }
+    private var overlayPresented: Bool {
+        passage != nil || publicationNote != nil || floatingMenu || floating.failed || library.error != nil
+    }
+
+    private func openPanel(_ panel: ReaderPanel) {
+        if panel == .correction { model.suggestions = [] }
+        if panel == .stats { activity.flush() }
+        chrome.open(panel)
+    }
+
+    private func showNote(chapter: Int, href: String) {
+        publicationTask?.cancel()
+        let client = library.client, id = book.id
+        publicationTask = Task {
+            let note = await Task.detached {
+                try? client.call("native_note", ["id": id, "chapter": chapter, "href": href], as: NativeNote.self)
+            }.value
+            guard !Task.isCancelled, !navigation.closed else { return }
+            publicationNote = note
         }
     }
-    @AppStorage("preview.backgroundHex") private var backgroundHex = "F7F2E8"
-    @AppStorage("preview.textHex") private var textHex = "252525"
-    @AppStorage("preview.paragraphSpacing") private var paragraphSpacing = 0.65
-    @AppStorage("preview.pageMargin") private var pageMargin = 24.0
-    @AppStorage(ReadingSpread.preferenceKey) private var forceSingleColumn = false
-    @AppStorage("preview.firstLineIndent") private var firstLineIndent = 2.0
-    @AppStorage("preview.justified") private var justified = true
-    @AppStorage("preview.backgroundImageName") private var backgroundImageName = ""
-    @AppStorage("preview.backgroundImageEnabled") private var backgroundImageEnabled = true
-    @AppStorage("preview.backgroundImageOpacity") private var backgroundImageOpacity = 0.22
-    private var options: ReaderOptions {
-        let paint = appearance.style[dark: appearanceDark]
-        return .init(fontSize: fontSize, lineHeight: lineHeight, fontName: latinFontName, theme: "custom", sliding: pageAnimation != "curl" || reduceMotion,
-        backgroundHex: paint.paper, textHex: paint.ink, paragraphSpacing: paragraphSpacing, pageMargin: pageMargin, firstLineIndent: firstLineIndent, justified: justified, cjkFontName: fontName, nativeRevision: nativeRevision, readingMode: ReadingMode.resolve(style: readingMode, animation: pageAnimation), backgroundImageName: paint.image, backgroundImageEnabled: !paint.image.isEmpty, backgroundImageOpacity: paint.strength, forceSingleColumn: forceSingleColumn) }
-    private var bookmarked: Bool { annotations.value.bookmarks.contains { $0.chapter == current.chapter && $0.block == current.block } }
-    private var showTools: Bool { tools && panel == nil && passage == nil }
-    private var showTopTools: Bool { tools && passage == nil && (panel == nil || panelDetent != .large) }
+
+    private func openLink(chapter: Int, href: String) {
+        publicationTask?.cancel()
+        let link = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: link), let scheme = url.scheme?.lowercased(),
+           ["https", "http", "mailto", "tel"].contains(scheme) {
+            openURL(url)
+            return
+        }
+        let client = library.client, id = book.id
+        publicationTask = Task {
+            let target = await Task.detached {
+                try? client.call("native_link", ["id": id, "chapter": chapter, "href": link], as: ReadingAnchor?.self)
+            }.value
+            guard !Task.isCancelled, !navigation.closed, let target else { return }
+            navigate(to: target)
+        }
+    }
+
     private var readingSurface: some View {
         ZStack {
             Color(uiColor: options.paper).ignoresSafeArea()
-            if prepared || (annotationsReady && nativeStyles[current.chapter] != nil) {
+            if prepared || (annotationsReady && native.styles[current.chapter] != nil) {
             NativeReader(book: book, initial: library.anchors[book.id] ?? book.entry.anchor, options: options, annotations: annotations.value, annotationRevision: annotations.revision,
-                         speechHighlight: speech.highlight, followSpeech: speech.following, selected: { activity.touch(); passage = $0 }, jump: jump, jumpID: jumpingID,
-                         toggleTools: { activity.touch(); withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.35)) { tools.toggle() } },
-                         turning: { activity.touch(); speech.detach(); withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.25)) { tools = false } },
+                         speechHighlight: speech.highlight, followSpeech: speech.following, selected: { activity.touch(); passage = $0 }, jump: navigation.ready?.target, jumpID: navigation.ready?.id ?? 0,
+                         toggleTools: { activity.touch(); withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.35)) { chrome.tools.toggle() } },
+                         turning: { activity.touch(); speech.detach(); withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.25)) { chrome.tools = false } },
                          visible: { anchor, label in current = anchor; position = label; if !prepared { prepared = true; ready() } },
                          committed: { anchor in
                              // A page turn completed after the remote offer: this local edit is newer.
-                             navigationPreparation?.cancel()
-                             jumpOrigins.removeAll(); remoteJumps.removeAll(); returningJumps.removeAll(); jump = nil
+                             publicationTask?.cancel()
+                             navigation.cancel()
                              library.save(anchor, for: book)
                          },
-                         publicationNote: { chapter,href in
-                             let client=library.client;let id=book.id
-                             Task {publicationNote=try? await Task.detached {try client.call("native_note",["id":id,"chapter":chapter,"href":href],as:NativeNote.self)}.value}
-                         }, publicationEvent: { chapter,node in
-                             guard scriptsEnabled,(nativeEvents[chapter]?.count ?? 0)<128 else {return}
-                             nativeEvents[chapter,default:[]].append(node)
-                         }, publicationLink: { chapter,href in
-                             publicationLinkTask?.cancel()
-                             let href=href.trimmingCharacters(in:.whitespacesAndNewlines)
-                             if let url=URL(string:href),let scheme=url.scheme?.lowercased(),["https","http","mailto","tel"].contains(scheme) {
-                                 openURL(url);return
-                             }
-                             let client=library.client,id=book.id
-                             publicationLinkTask=Task {
-                                 let target=await Task.detached {try? client.call("native_link",["id":id,"chapter":chapter,"href":href],as:ReadingAnchor?.self)}.value
-                                 guard !Task.isCancelled,let target else{return}
-                                 navigate(to: target)
-                             }
-                         }, nativeStyles: nativeStyles, failed: {jumpOrigins.removeAll();remoteJumps.removeAll();returningJumps.removeAll();library.fail($0,title:L("reader.error_open_failed"))}, viewportChanged: { viewport = $0 }, contentVisible: contentVisible, immersiveStatus: showImmersiveStatus ? statusInfo : nil, navigated: completedNavigation, navigationAllowed: { !navigationClosed && jumpOrigins[$0] != nil })
+                         publicationNote: showNote,
+                         publicationEvent: { native.record(chapter: $0, node: $1) },
+                         publicationLink: openLink,
+                         nativeStyles: native.styles, failed: {navigation.cancel();library.fail($0,title:L("reader.error_open_failed"))}, viewportChanged: { viewport = $0 }, contentVisible: contentVisible, immersiveStatus: display.showImmersiveStatus ? statusInfo : nil, navigated: completedNavigation, navigationAllowed: navigation.allows)
                 .ignoresSafeArea()
             }
-            GeometryReader { geometry in
-                let frame=geometry.frame(in:.global)
-                let top=viewport.bounds.isEmpty ? geometry.safeAreaInsets.top : max(0,viewport.safe.top-frame.minY)
-                let bottom=viewport.bounds.isEmpty ? geometry.safeAreaInsets.bottom : max(0,frame.maxY-(viewport.bounds.maxY-viewport.safe.bottom))
-                let left=viewport.bounds.isEmpty ? geometry.safeAreaInsets.leading : max(0,viewport.safe.left-frame.minX)
-                let right=viewport.bounds.isEmpty ? geometry.safeAreaInsets.trailing : max(0,frame.maxX-(viewport.bounds.maxX-viewport.safe.right))
-                ReaderChromeGlassContainer {
-                VStack(spacing: 0) {
-                        HStack(spacing: 8) {
-                          if showTopTools {
-                            ReaderChromeButton(symbol:"xmark",label:L("nav.back_to_library"),tint:chromeInk,nativeGlass:false,action:close)
-                                .frame(width:44,height:44)
-                                .readerChromeGlass(in: Circle(), id: "close", namespace: chromeGlass)
-                            HStack(spacing: 0) {
-                                Spacer(minLength: 0)
-                                VStack(spacing: 2) {
-                                    Text(book.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                    Text("\(current.chapter+1)/\(book.chapters.count) · \(book.chapters.indices.contains(current.chapter) ? book.chapters[current.chapter].title : "")")
-                                        .font(.system(size: 11)).foregroundStyle(Color(uiColor: chromeInk).opacity(0.65)).lineLimit(1)
-                                }.padding(.horizontal, 12).padding(.vertical, 7)
-                                .background(Color(uiColor: options.paper).opacity(0.96), in: RoundedRectangle(cornerRadius: 16))
-                                .readerChromeTitleGlass(namespace: chromeGlass)
-                                .accessibilityElement(children: .combine)
-                                Spacer(minLength: 0)
-                            }.frame(maxWidth: 420).frame(maxWidth: .infinity)
-                                .allowsHitTesting(false)
-                            ReaderChromeButton(symbol:bookmarked ? "bookmark.fill" : "bookmark",
-                                label:bookmarked ? L("reader.remove_bookmark") : L("context.bookmark"),
-                                tint:chromeInk,enabled:!annotations.busy,nativeGlass:false) {
-                                    Task {await annotations.perform(["action":"bookmark","chapter":current.chapter,"block":current.block])}
-                                }.frame(width:44,height:44)
-                                .readerChromeGlass(in: Circle(), id: "bookmark", namespace: chromeGlass)
-                          }
-                        }
-                        .frame(height:44)
-                        .padding(.leading,left+16).padding(.trailing,right+16)
-                    Spacer(minLength: 0)
-                    ZStack(alignment: .trailing) {
-                        if speech.hasSession && panel == nil && passage == nil {
-                            ReadingSpeechCapsule(speech: speech, current: current, open: { panel = "speech" })
-                                .padding(.leading, jumpHistory.previous == nil ? 0 : 56)
-                                .padding(.trailing, showTools ? 56 : 0)
-                        } else if options.readingMode == .scroll {
-                            Text(position).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                                .padding(.trailing, showTools ? 56 : 0).allowsHitTesting(false)
-                        }
-                        if showTools {
-                            ReadingToolsMenu(tint: chromeInk,
-                                contents: { panelDetent = .large; panel = "toc" }, settings: { panel = "settings" },
-                                speech: { panel = "speech" },
-                                annotations: { panel = "annotations" },
-                                correction: { model.suggestions = []; panel = "correction" },
-                                search: { panelDetent = .large; panel = "search" },
-                                statistics: { activity.flush(); panelDetent = .large; panel = "stats" },
-                                night: appearanceDark,
-                                dayNight: {
-                                    appearanceLink.toggleReading()
-                                }, visibility: {quickMenuOpen=$0;activity.touch()},
-                                synchronize: { if account.enabled { account.syncNow() } else { openSync() } }, syncing: account.syncing)
-                                .frame(width: 44, height: 44)
-                                .readerChromeGlass(in: Circle(), id: "menu", namespace: chromeGlass)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .trailing).frame(height: 44).padding(.leading,left+16).padding(.trailing,right+16)
-                        .overlay(alignment: .leading) {
-                            if showTools || returnExpanded, let point = jumpHistory.previous {
-                                ReadingReturnButton(point: point, expanded: returnExpanded && !speech.hasSession) { navigate(to: point.anchor, returning: true) }
-                                    .frame(maxWidth: max(44, min(320, geometry.size.width-left-right-104)), alignment: .leading)
-                                    .padding(.leading,left+16)
-                            }
-                        }
-                        .padding(.bottom, options.readingMode.paginated ? 24 : 0)
-                        .overlay(alignment: .bottomLeading) {
-                            if options.readingMode == .scroll, showImmersiveStatus, let statusInfo {
-                                ReadingImmersiveStatus(info: statusInfo, ink: options.ink).padding(.leading,left+16)
-                            }
-                        }
-                }
-                .padding(.top,top+8).padding(.bottom,bottom+8)
-                .foregroundStyle(Color(uiColor: chromeInk))
-                .buttonStyle(.plain).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: panel)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: panelDetent)
-            }
+            ReadingToolbar(
+                book: book, current: current, position: position, viewport: viewport,
+                options: options, status: display.showImmersiveStatus ? statusInfo : nil,
+                chrome: chrome, selecting: passage != nil, speech: speech, annotations: annotations,
+                navigation: navigation, syncing: account.syncing, close: close, openPanel: openPanel,
+                toggleFloating: { if floating.presenting { floating.close() } else { floatingMenu = true } },
+                synchronize: { if account.enabled { account.syncNow() } else { openSync() } },
+                menuChanged: { chrome.menuOpen = $0; activity.touch() },
+                returnTo: { navigate(to: $0, returning: true) }
+            )
         }
     }
     private var readingPanels: some View {
@@ -328,148 +214,155 @@ struct ReadingWorkspace: View {
             NavigationStack {ScrollView {Text(note.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(24)}.navigationTitle(L("reader.publication_note")).navigationBarTitleDisplayMode(.inline).toolbar {ToolbarItem(placement:.confirmationAction){Button(L("settings.close")){publicationNote=nil}}}}.readerPanelSurface(appearance: appearanceLink).presentationDetents([.medium,.large])
         }
         .sheet(item: $passage) { SelectedTextView(passage: $0, annotations: annotations).readerPanelSurface(appearance: appearanceLink) }
-        .task { _ = await annotations.perform(); annotationsReady = true }
-        .statusBarHidden(!tools)
-        .persistentSystemOverlays(tools ? .visible : .hidden)
-        .sheet(item: Binding(get: { panel.map(ReaderPanel.init) }, set: { panel = $0?.id })) { selected in
-            NavigationStack {
-                Group {
-                if selected.id == "toc" {
-                    ReaderContentsView(book: book, current: current) { anchor in
-                        navigate(to: anchor)
-                    }
-                } else if selected.id == "search" {
-                    ReaderSearchView(book: book) { anchor in
-                        navigate(to: anchor)
-                    }
-                } else if selected.id == "annotations" {
+        .statusBarHidden(!chrome.tools)
+        .persistentSystemOverlays(chrome.tools ? .visible : .hidden)
+        .sheet(item: $chrome.panel) { selected in
+            ReadingPanelSheet(panel: selected, detent: $chrome.detent) {
+                switch selected {
+                case .toc:
+                    ReaderContentsView(book: book, current: current) { navigate(to: $0) }
+                case .search:
+                    ReaderSearchView(book: book) { navigate(to: $0) }
+                case .annotations:
                     AnnotationsView(annotations: annotations, current: current, jump: { navigate(to: $0) })
-                } else if selected.id == "correction" {
+                case .correction:
                     CorrectionView(model: model, annotations: annotations, chapter: current.chapter)
-                } else if selected.id == "stats" {
-                    ReadingStatsView(library: library, currentID: book.id, syncSettings: {activity.stop();openSync()})
-                } else if selected.id == "speech" {
+                case .stats:
+                    ReadingStatsView(library: library, currentID: book.id, syncSettings: { activity.stop(); openSync() })
+                case .speech:
                     ReadingSpeechPanel(speech: speech, current: current)
-                } else {
-                    ReaderAppearanceSettings(fontSize: $fontSize, lineHeight: $lineHeight, fontName: $fontName,
-                        theme: $theme, readingMode: $readingMode, backgroundHex: $backgroundHex, textHex: $textHex,
-                        paragraphSpacing: $paragraphSpacing, pageMargin: $pageMargin, firstLineIndent: $firstLineIndent, justified: $justified, pageAnimation: $pageAnimation, latinFontName: $latinFontName, cssPolicy: $cssPolicy, scriptsEnabled: $scriptsEnabled, showImmersiveStatus: $showImmersiveStatus, backgroundImageName: $backgroundImageName, backgroundImageEnabled: $backgroundImageEnabled, backgroundImageOpacity: $backgroundImageOpacity, appearance: appearanceBinding, appearanceDark: appearanceDark)
+                case .settings:
+                    ReaderAppearanceSettings()
                 }
-                }
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { Button(selected.id == "speech" ? L("common.collapse") : selected.id == "stats" ? L("settings.close") : L("manage.done")) { panel = nil } }
-                    if selected.id == "settings" || selected.id == "speech" {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button { panelDetent = panelDetent == .large ? .medium : .large } label: {
-                                Image(systemName: panelDetent == .large ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                            }.accessibilityLabel(panelDetent == .large ? (selected.id == "speech" ? L("reader.collapse_tts_panel") : L("reader.collapse_settings")) : (selected.id == "speech" ? L("reader.expand_tts_panel") : L("reader.expand_settings")))
-                        }
+            }
+        }
+    }
+    private func closeSession() {
+        navigation.close()
+        publicationTask?.cancel()
+        publicationTask = nil
+        activity.stop()
+        floating.close()
+        speech.stop()
+        model.cancel()
+    }
+
+    private func updateStatus() async {
+        guard display.showImmersiveStatus && phase == .active else {
+            statusInfo = nil
+            return
+        }
+        ReadingStatusInfo.beginMonitoring()
+        defer { ReadingStatusInfo.endMonitoring() }
+        while !Task.isCancelled {
+            statusInfo = ReadingStatusInfo.current()
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+        }
+    }
+
+    private var session: some View {
+        let paper = options.paper
+        let reading = chrome.canRead(
+            prepared: prepared, visible: contentVisible, active: phase == .active,
+            overlay: overlayPresented || introducing
+        )
+        let needsIntroduction = reading && !introductionSeen
+        let countReading = reading && introductionSeen
+        return readingPanels
+            .onAppear {
+                navigation.resume()
+                paperChanged(paper)
+                #if DEBUG
+                    if CommandLine.arguments.contains("--appearance-settings") {
+                        chrome.detent = .large
+                        chrome.open(.settings)
                     }
+                #endif
+            }
+            .onDisappear(perform: closeSession)
+            .task(id: library.annotationSyncRevision) {
+                _ = await annotations.perform()
+                if !Task.isCancelled { annotationsReady = true }
+            }
+            .onChange(of: annotations.revision) { _, _ in
+                speech.refreshText(corrections: annotations.value.corrections ?? [])
+            }
+            .onChange(of: paper) { _, value in paperChanged(value) }
+            .task(id: display.showImmersiveStatus && phase == .active) { await updateStatus() }
+            .task(id: needsIntroduction) {
+                if needsIntroduction {
+                    chrome.tools = true
+                    introducing = true
                 }
-                .toolbarBackground(Color(uiColor: .systemGroupedBackground), for: .navigationBar)
-                .toolbarBackground(.visible, for: .navigationBar)
             }
-            .environment(\.colorScheme, appearanceLink.appDark ? .dark : .light)
-            .tint(Color(uiColor: .systemBlue))
-            .readerPanelSurface(appearance: appearanceLink)
-            .presentationDetents([.medium, .large], selection: $panelDetent).presentationDragIndicator(.visible)
-            .presentationBackgroundInteraction(panel == "speech" ? .enabled(upThrough: .medium) : .disabled)
-        }
-    }
-    private var introductionReady: Bool {
-        prepared && contentVisible && scenePhase == .active && !introductionSeen && panel == nil && passage == nil && publicationNote == nil && !quickMenuOpen
-    }
-    private var readingLifecycle: some View {
-        readingPanels
-        .task(id: introductionReady) {
-            if introductionReady { tools = true; introductionPresented = true }
-        }
-        .sheet(isPresented: $introductionPresented, onDismiss: { tools = true }) {
-            ReadingIntroductionView { introductionPresented = false; tools = true }
+            .sheet(isPresented: $introducing, onDismiss: { chrome.tools = true }) {
+                ReadingIntroductionView {
+                    introducing = false
+                    chrome.tools = true
+                }
                 .onAppear { introductionSeen = true }
-        }
-        .onAppear {
-            paperChanged(options.paper)
-            #if DEBUG
-            if CommandLine.arguments.contains("--appearance-settings") { panelDetent = .large; panel = "settings" }
-            #endif
-        }
-        .task(id: "\(showImmersiveStatus)/\(scenePhase)") {
-            guard showImmersiveStatus, scenePhase == .active else { statusInfo = nil; return }
-            ReadingStatusInfo.beginMonitoring()
-            defer { ReadingStatusInfo.endMonitoring() }
-            while !Task.isCancelled {
-                statusInfo = ReadingStatusInfo.current()
-                do { try await Task.sleep(for: .seconds(15)) } catch { break }
             }
-        }
-        .onChange(of: options.paper) { _, value in paperChanged(value) }
-        .onChange(of: library.annotationSyncRevision) { _, _ in
-            Task { _ = await annotations.perform() }
-        }
-        .onChange(of: annotations.revision) { _, _ in speech.refreshText(corrections: annotations.value.corrections ?? []) }
-    }
-    private var readingActivity: some View {
-        readingLifecycle
-        .task {
-            while !Task.isCancelled {
-                activity.sample(reading: prepared && !introductionPresented && scenePhase == .active && !quickMenuOpen && panel == nil && passage == nil && publicationNote == nil, listening: speech.audible)
-                try? await Task.sleep(for: .seconds(1))
+            // Change the timer input immediately on cover/background transitions.
+            // Audible narration can continue while the page is hidden.
+            .task(id: countReading) {
+                while !Task.isCancelled {
+                    activity.sample(reading: countReading, listening: speech.audible)
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                }
             }
-        }
-        .onChange(of: current) { _, _ in if !speech.following || speech.state == .idle {activity.touch()} }
-        .onChange(of: quickMenuOpen) { _, open in if open {activity.sample(reading:false,listening:speech.audible)} }
-        .onChange(of: showTools) { _, visible in if !visible {quickMenuOpen = false} }
-        .onChange(of: panel) { _, value in activity.touch(); if value != nil { activity.sample(reading: false, listening: speech.audible) } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { speech.pause(); activity.stop() } else {activity.touch()} }
-        .onDisappear { navigationClosed = true; activity.stop();publicationLinkTask?.cancel();navigationPreparation?.cancel() }
+            .onChange(of: current) { _, _ in
+                if !speech.following || speech.state == .idle { activity.touch() }
+            }
+            .onChange(of: chrome.showsTools(selecting: overlayPresented)) { _, visible in
+                if !visible { chrome.menuOpen = false }
+            }
+            .onChange(of: chrome.panel) { _, _ in activity.touch() }
+            .onChange(of: phase) { _, next in
+                if next == .active {
+                    activity.touch()
+                } else {
+                    activity.sample(reading: false, listening: speech.audible)
+                    activity.flush()
+                }
+            }
     }
+
     private var nativeReading: some View {
-        readingActivity
-        .task(id: "\(cssPolicy)/\(scriptsEnabled)/\(current.chapter)/\(nativeEvents)") {
-            await prepareNativePresentation()
+        let request = ReaderNativeStyles.Request(
+            chapter: current.chapter, policy: display.policy, prepared: prepared, eventRevision: native.eventRevision
+        )
+        return session
+        .task(id: request) {
+            await native.refresh(request) { navigation.ready?.target.chapter }
         }
-        .onChange(of: cssPolicy) { _,_ in nativeStyles=[:] }
-        .onChange(of: scriptsEnabled) { _,_ in nativeStyles=[:];nativeEvents=[:] }
-        .onDisappear { speech.stop(); model.cancel() }
-        .onChange(of: library.offer?.id) { _, _ in
-            guard let offer=library.offer else { return }
-            navigate(to: offer.anchor, remote: true); library.offer=nil
+        .onChange(of: library.offer, initial: true) { _, offer in
+            guard let offer, offer.path == book.entry.path, offer.path == library.openPath else { return }
+            library.offer = nil
+            navigate(to: offer.anchor, remote: true)
         }
     }
     var body: some View {
         nativeReading
+        .overlay(alignment: .bottom) {
+            if floating.presenting {
+                FloatingVideoSurface(reader: floating)
+                    .frame(width: 240, height: 200).allowsHitTesting(false)
+            }
+        }
+        .sheet(isPresented: $floatingMenu) {
+            FloatingSettingsSheet(reader: floating, speech: speech, current: current) { anchor in
+                library.save(anchor, for: book)
+            } restore: { anchor in
+                if !navigation.closed { navigate(to: anchor) }
+            }
+        }
+        .alert(L("floating.title"), isPresented: $floating.failed) {
+            Button(L("manage.done"), role: .cancel) {}
+        } message: { Text(floating.message) }
         .alert(LM(library.errorTitle), isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button(L("manage.done"), role: .cancel) { library.error = nil }
         } message: { Text(LM(library.error ?? "")) }
     }
-
-    @MainActor private func prepareNativePresentation() async {
-        let client=library.client, id=book.id, mode=cssPolicy, enabled=scriptsEnabled, events=nativeEvents
-        let indices=Array(max(0,current.chapter-2)..<min(book.chapters.count,current.chapter+3))
-        let chapter=current.chapter
-        let first=await Task.detached { () -> NativePresentation in
-            _ = try? book.chapter(at:chapter)
-            return (try? client.call("native_presentation",["id":id,"chapter":chapter,"policy":mode,"scripts":enabled,"events":(events[chapter] ?? []).map {["node":$0]}],as:NativePresentation.self)) ?? NativePresentation(styles:[],errors:[])
-        }.value
-        guard !Task.isCancelled else {return}
-        nativeStyles[chapter]=first.styles; nativeRevision += 1
-        // Optional neighbour styles must not trigger a second first-screen layout.
-        while !prepared && !Task.isCancelled { try? await Task.sleep(for:.milliseconds(16)) }
-        guard !Task.isCancelled else {return}
-        let result=await Task.detached {
-            indices.filter {$0 != chapter}.reduce(into:[Int:NativePresentation]()) { result,index in
-                _ = try? book.chapter(at:index)
-                result[index]=try? client.call("native_presentation",["id":id,"chapter":index,"policy":mode,"scripts":enabled,"events":(events[index] ?? []).map {["node":$0]}],as:NativePresentation.self)
-            }
-        }.value
-        guard !Task.isCancelled else {return}
-        var styles = nativeStyles.filter { indices.contains($0.key) || $0.key == jump?.chapter }
-        for (index, value) in result { styles[index] = value.styles }
-        if styles != nativeStyles { nativeStyles = styles; nativeRevision += 1 }
-    }
-
 }
-struct ReaderPanel: Identifiable { var id: String }
 
 private extension Array { subscript(safe index:Int)->Element? {indices.contains(index) ? self[index] : nil} }

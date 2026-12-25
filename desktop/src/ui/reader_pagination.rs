@@ -29,6 +29,22 @@ impl From<Vec<(usize, usize)>> for PageRanges {
     }
 }
 impl PageRanges {
+    /// A long block can span several pages. Resolve to the last fragment at or before the offset.
+    pub(super) fn page_at(&self, block: usize, char_offset: usize) -> Option<usize> {
+        self.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(page, &(start, end))| {
+                (start <= block
+                    && block < end
+                    && (start != block
+                        || self
+                            .fragment(page)
+                            .is_none_or(|fragment| fragment.char_offset <= char_offset)))
+                .then_some(page)
+            })
+    }
+
     pub fn fragment(&self, page: usize) -> Option<PageFragment> {
         self.fragments.get(page).copied()
     }
@@ -93,7 +109,10 @@ impl crate::app::ReaderApp {
         height: f32,
         width: f32,
     ) -> PageRanges {
-        use super::{reader_block::render_content_layout, reader_state::*};
+        use super::{
+            reader_block::{render_content_layout, ChapterContent, ContentSlice, ContentStyle},
+            reader_state::*,
+        };
         let Some(ch) = self.book.as_ref().and_then(|b| b.chapters.get(chapter)) else {
             return PageRanges::default();
         };
@@ -120,23 +139,27 @@ impl crate::app::ReaderApp {
             begin_measurement();
             render_content_layout(
                 &mut child,
-                0.,
-                width,
-                &ch.title,
-                &ch.blocks,
-                index,
-                index + 1,
-                false,
-                None,
-                self.font_size,
-                self.title_font_scale,
-                self.reader_bg_color,
-                chapter,
-                self.reader_font_color,
-                family,
-                &self.i18n,
+                ContentStyle {
+                    h_margin: 0.,
+                    text_width: width,
+                    font_size: self.font_size,
+                    title_font_scale: self.title_font_scale,
+                    bg_color: self.reader_bg_color,
+                    font_color: self.reader_font_color,
+                    font_family_name: family,
+                    i18n: &self.i18n,
+                },
+                &ChapterContent {
+                    index: chapter,
+                    chapter: ch,
+                    highlights: &Default::default(),
+                },
+                ContentSlice {
+                    blocks: index..index + 1,
+                    show_title: false,
+                    fragment: None,
+                },
                 &mut None,
-                &Default::default(),
             );
             let mut geometry =
                 TABLE_SOURCE.with(|cells| cells.borrow_mut().drain(..).collect::<Vec<_>>());
@@ -280,8 +303,32 @@ pub(crate) fn measured_pages(blocks: &[(f32, Vec<Rect>)], budget: f32, title: f3
 
 #[cfg(test)]
 mod tests {
-    use super::super::{reader_block::render_content_layout, reader_state::*};
+    use super::super::{
+        reader_block::{render_content_layout, ChapterContent, ContentSlice, ContentStyle},
+        reader_state::*,
+    };
     use super::*;
+
+    #[test]
+    fn locator_matches_the_last_fragment_before_the_requested_character() {
+        let pages = PageRanges {
+            ranges: vec![(0, 2), (1, 2), (1, 3)],
+            fragments: [0, 25, 60]
+                .into_iter()
+                .map(|char_offset| PageFragment {
+                    char_offset,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        assert_eq!(pages.page_at(0, 99), Some(0));
+        assert_eq!(pages.page_at(1, 24), Some(0));
+        assert_eq!(pages.page_at(1, 25), Some(1));
+        assert_eq!(pages.page_at(1, 60), Some(2));
+        assert_eq!(pages.page_at(2, 0), Some(2));
+        assert_eq!(pages.page_at(3, 0), None);
+    }
+
     use reader_core::epub::{ContentBlock, EpubBook, InlineStyle, TextSpan};
 
     #[test]
@@ -392,16 +439,11 @@ mod tests {
                 app.current_chapter = chapter;
                 app.current_page = 0;
                 app.pages_dirty = true;
-                app.page_curl.clear();
-                app.reader_render_blocks = None;
+                app.cancel_page_turn();
                 let jump_frame = frame(&mut app, &ctx, &mut time);
                 let mut timings = Vec::new();
                 for turn in 0..8 {
-                    if turn < 4 {
-                        app.next_page()
-                    } else {
-                        app.prev_page()
-                    };
+                    app.turn_reader_page(turn < 4);
                     for _ in 0..36 {
                         timings.push(frame(&mut app, &ctx, &mut time));
                     }
@@ -414,8 +456,7 @@ mod tests {
             app.current_chapter = chapter;
             app.current_page = 0;
             app.pages_dirty = true;
-            app.page_curl.clear();
-            app.reader_render_blocks = None;
+            app.cancel_page_turn();
             frame(&mut app, &ctx, &mut time);
         }
         let stats = app.book.as_ref().unwrap().chapter_cache_stats();
@@ -554,23 +595,27 @@ mod tests {
                             egui::CentralPanel::default().show(ctx, |ui| {
                                 render_content_layout(
                                     ui,
-                                    0.,
-                                    width,
-                                    &ch.title,
-                                    &ch.blocks,
-                                    start,
-                                    end,
-                                    page == 0,
-                                    ranges.fragment(page),
-                                    18.,
-                                    1.5,
-                                    egui::Color32::WHITE,
-                                    chapter,
-                                    None,
-                                    "Sans",
-                                    &app.i18n,
+                                    ContentStyle {
+                                        h_margin: 0.,
+                                        text_width: width,
+                                        font_size: 18.,
+                                        title_font_scale: 1.5,
+                                        bg_color: egui::Color32::WHITE,
+                                        font_color: None,
+                                        font_family_name: "Sans",
+                                        i18n: &app.i18n,
+                                    },
+                                    &ChapterContent {
+                                        index: chapter,
+                                        chapter: ch,
+                                        highlights: &Default::default(),
+                                    },
+                                    ContentSlice {
+                                        blocks: start..end,
+                                        show_title: page == 0,
+                                        fragment: ranges.fragment(page),
+                                    },
                                     &mut None,
-                                    &Default::default(),
                                 );
                             });
                         });
@@ -683,23 +728,27 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             render_content_layout(
                                 ui,
-                                0.,
-                                width,
-                                &book.chapters[0].title,
-                                &book.chapters[0].blocks,
-                                start,
-                                end,
-                                page == 0,
-                                Some(fragment),
-                                font,
-                                1.5,
-                                egui::Color32::WHITE,
-                                0,
-                                None,
-                                "ReaderFont",
-                                &app.i18n,
+                                ContentStyle {
+                                    h_margin: 0.,
+                                    text_width: width,
+                                    font_size: font,
+                                    title_font_scale: 1.5,
+                                    bg_color: egui::Color32::WHITE,
+                                    font_color: None,
+                                    font_family_name: "ReaderFont",
+                                    i18n: &app.i18n,
+                                },
+                                &ChapterContent {
+                                    index: 0,
+                                    chapter: &book.chapters[0],
+                                    highlights: &Default::default(),
+                                },
+                                ContentSlice {
+                                    blocks: start..end,
+                                    show_title: page == 0,
+                                    fragment: Some(fragment),
+                                },
                                 &mut None,
-                                &Default::default(),
                             );
                         });
                     });

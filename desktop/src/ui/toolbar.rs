@@ -424,6 +424,18 @@ impl ReaderApp {
                                 self.reader_menu_action(ui.ctx(), "annotations");
                                 ui.memory_mut(|m| m.close_popup());
                             }
+                            if menu_action(
+                                ui,
+                                Icon::Floating,
+                                self.i18n.t("floating.title"),
+                                false,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                                self.open_floating(ui.ctx());
+                            }
                             let night = self.reader_is_night();
                             if menu_action(
                                 ui,

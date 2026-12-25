@@ -51,6 +51,43 @@ enum SpeechText {
         return result
     }
 
+    // Pack whole visual lines across nearby blocks. Newlines only belong to the
+    // display string, while the two anchors stay in original EPUB coordinates.
+    static func floatingPages(_ blocks: [SpeechTextUnit], fourLines: Bool, wide: Bool = false) -> [SpeechTextUnit] {
+        let columns = wide && fourLines ? 15 : 12
+        let capacity = fourLines ? 4 : 2
+        var pages: [SpeechTextUnit] = []
+        var rows: [SpeechTextUnit] = []
+        func flush() {
+            guard let first = rows.first, let last = rows.last else { return }
+            pages.append(.init(text: rows.map(\.text).joined(separator: "\n"),
+                               anchor: first.anchor, end: last.end, sourceIndex: first.sourceIndex))
+            rows.removeAll(keepingCapacity: true)
+        }
+        for block in blocks {
+            if let last = rows.last, last.end.chapter != block.anchor.chapter { flush() }
+            var text = block.text[...]
+            var offset = block.anchor.charOffset
+            while !text.isEmpty {
+                let sample = text.prefix(columns + 1)
+                var count = min(columns, sample.count)
+                if sample.count > columns, let next = sample.last, "，。！？、；：）】》”’.,!?".contains(next) {
+                    count -= 1
+                }
+                let part = text.prefix(count)
+                let start = ReadingAnchor(chapter: block.anchor.chapter, block: block.anchor.block, charOffset: offset)
+                offset += part.unicodeScalars.count
+                let end = ReadingAnchor(chapter: start.chapter, block: start.block, charOffset: offset)
+                rows.append(.init(text: String(part.map { $0.isNewline ? " " : $0 }),
+                                  anchor: start, end: end, sourceIndex: block.sourceIndex))
+                text = text.dropFirst(count)
+                if rows.count == capacity { flush() }
+            }
+        }
+        flush()
+        return pages
+    }
+
     static func scalarOffset(in text: String, utf16Offset: Int) -> Int {
         var units = 0, count = 0
         for scalar in text.unicodeScalars {

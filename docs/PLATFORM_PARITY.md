@@ -1,6 +1,6 @@
 # 三端功能对照
 
-核对日期：2026-10-24；功能以 V2.0.3（90cb519）为准。三端指桌面、Android 和 iOS / iPadOS。
+本文对应当前分支的源码。已发布版本的功能请以对应标签的文档为准。
 
 表中“已接入”表示对应客户端已有完整调用路径，不等于所有真机操作均已验收。
 
@@ -23,6 +23,8 @@
 | 从文件选择器一次导入多本 EPUB | 已接入；后台逐本导入、单本失败不阻断 | 已接入 | 已接入；单本失败不阻断 |
 | 中英文字体分开设置／英文跟随中文 | 已接入 | 已接入；绘制与分页测量共用字形范围 | 已接入 |
 | 在线朗读 | Edge 在线语音 | Edge 在线语音 | Edge 在线语音，另可选系统语音 |
+| [悬浮阅读](FLOATING_READER.md) | 独立小窗、置顶、隐身及自定义显隐快捷键 | 跨应用悬浮窗，需系统授权 | 系统画中画，iPad 可在进入前预览 |
+| 小窗排版与插图 | 首行缩进、图文混排、放大预览 | 首行缩进、图文混排、双指缩放 | 两行或四行，插图单独一页 |
 | 本机系统语音朗读 | 未接入 | 未接入 | 已接入；取决于可用系统语音 |
 | 选词查词 | 原生服务结果／主动打开汉典 | 原生服务结果／主动打开汉典 | 系统词典或自定义服务 |
 | 选词翻译 | 原生结果、语言选择、重试 | 原生结果、语言选择、重试 | 原生结果、语言选择、重试 |
@@ -60,7 +62,7 @@
 - TXT：[共享分章与选择接口](../core/src/txt/mod.rs)、[桌面导入界面](../desktop/src/ui/txt_import.rs)、[Android 导入界面](../android/app/src/main/java/com/epub/reader/ui/library/TxtImportDialog.kt)、[iOS 导入与校正](../ios/Reader/TxtImport.swift)。
 - 字体与朗读：[字体说明](FONTS.md)、[Android 设置](../android/app/src/main/java/com/epub/reader/ui/reader/ReaderSettingsSheet.kt)、[桌面朗读](../desktop/src/ui/tts.rs)、[Android 朗读](../android/app/src/main/java/com/epub/reader/tts/TtsManager.kt)、[iOS 语音选择](../ios/Reader/ReadingSpeechPanel.swift)。
 - 查词／翻译：[桌面选区操作](../desktop/src/ui/reader_block.rs)、[Android 查询弹窗](../android/app/src/main/java/com/epub/reader/ui/reader/SelectionDialogs.kt)、[iOS 阅读工具](../ios/Reader/ReadingTools.swift)。
-- 局域网：[桌面连接界面](../desktop/src/ui/sharing.rs)、[Android 发现与重连](../android/app/src/main/java/com/epub/reader/viewmodel/ReaderViewModel.kt)、[iOS 发现与配对入口](../ios/Reader/NearbySync.swift)。
+- 局域网：[桌面连接界面](../desktop/src/ui/sharing.rs)、[Android 设备发现](../android/app/src/main/java/com/epub/reader/viewmodel/PeerDiscovery.kt)、[Android 配对与重连](../android/app/src/main/java/com/epub/reader/viewmodel/NearbySync.kt)、[iOS 发现与配对入口](../ios/Reader/NearbySync.swift)。
 - 导出与贡献：[桌面导出选项](../desktop/src/ui/export_dialog.rs)、[共享重建导出](../core/src/export.rs)、[Android 桥接](../android-bridge/src/lib.rs)、[iOS 桥接](../ios-bridge/src/lib.rs)、[桌面样本贡献](../desktop/src/ui/csc_contribute.rs)、[Android 样本贡献](../android/app/src/main/java/com/epub/reader/util/GitHubContributor.kt)。
-- 导入选择器：[桌面](../desktop/src/app.rs)、[Android](../android/app/src/main/java/com/epub/reader/MainActivity.kt)、[iOS](../ios/Reader/ReaderPreviewApp.swift)。
+- 书籍导入流程：[桌面](../desktop/src/app/opening.rs)、[Android](../android/app/src/main/java/com/epub/reader/viewmodel/LibraryImporter.kt)、[iOS](../ios/Reader/ReaderPreviewApp.swift)。
 - CI / 本地检查：[iOS 工作流](../.github/workflows/ios-build.yml)、[本地运行检查收集器](../scripts/check-mobile-runtime.py)、[TXT 界面测试](../ios/UITests/TxtImportUITests.swift)。

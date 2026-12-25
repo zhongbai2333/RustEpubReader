@@ -246,8 +246,19 @@ android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/re
 tasks.named("preBuild") {dependsOn(readerCatalogs)}
 
 val validateReaderTranslations by tasks.registering(Exec::class) {
-    workingDir(rootProject.projectDir.parentFile)
-    commandLine("python3", "scripts/check-i18n.py")
+    val repo = rootProject.projectDir.parentFile
+    val report = layout.buildDirectory.file("reports/reader-i18n.json")
+    workingDir(repo)
+    inputs.files(
+        repo.resolve("scripts/check-i18n.py"), repo.resolve("scripts/i18n_source_scan.py"),
+        repo.resolve("scripts/i18n-literal-allowlist.json"),
+        repo.resolve("core/src/i18n/en.json"), repo.resolve("core/src/i18n/zh_cn.json"),
+        fileTree(repo.resolve("android/app/src/main/java")) { include("**/*.kt") },
+        fileTree(repo.resolve("ios/Reader")) { include("**/*.swift") },
+        fileTree(repo.resolve("desktop/src")) { include("**/*.rs") },
+    ).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.file(report)
+    commandLine("python3", "scripts/check-i18n.py", "--report", report.get().asFile.absolutePath)
 }
 readerCatalogs { dependsOn(validateReaderTranslations) }
 

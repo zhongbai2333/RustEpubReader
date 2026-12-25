@@ -80,8 +80,10 @@ readable, but all devices need upgrading to publish new recent-reading events.
 
 All three clients sync and apply reading progress first. The subsequent file
 phase transfers annotation metadata before EPUB files. The apply step rechecks the active account and operation state before merging
-staged annotations, including partial results from a failed book transfer. Results
-from cancelled tasks or a signed-out account cannot apply. The file phase uses validated device manifests as an index to avoid checking every
+staged annotations, including partial results from a failed book transfer. Cancellation
+before local commit prevents admission. Once a storage operation has begun it can
+finish, but a cancelled task cannot issue a late navigation request. The file phase
+uses validated device manifests as an index to avoid checking every
 already uploaded book individually. Automatic sync runs while the desktop app is
 open or a mobile app is in the foreground, normally every five minutes when idle. Changed reading positions are scheduled
 within about five seconds in the foreground, subject to network/backoff and an
@@ -115,6 +117,45 @@ may complete. File availability is checked against the current local library,
 rather than the historical upload/download inventory, so a missing local book can
 be downloaded again. Legacy local deletion markers no longer suppress cloud
 imports.
+
+## Concurrency and responsiveness
+
+Capture a reading edit's timestamp when the reader moves. Queueing, waiting on
+disk and applying another device's result must never advance that timestamp.
+A durable catalog update and a visible page turn are separate decisions. A
+delayed offer must still match the open book and the current reading session.
+
+| Client | Background work | UI and cancellation |
+| --- | --- | --- |
+| Android | `Library.disk` serializes catalog changes, backups, progress and sync publication. Each open session has one running write and one replaceable pending edit. | Navigation stays on Main. Changing books gives the new session a fresh slot so the previous book can finish saving. |
+| iOS | `CoreStore` serializes saves. One task drains the latest pending edit per book under one background assertion. | Cancellation changes the epoch. GitHub sync checks it again after waiting for the storage lock. The next sync clears abandoned staging. |
+| Desktop | The worker prepares the catalog, transfers and validates EPUBs, installs books, reconciles archives, and merges activity, progress and annotations. | The UI reads the current shelf and open config, merges the returned journal with newer local edits, then publishes it. Continuous reading keeps the first 400 ms deadline and replaces the pending position. |
+
+GitHub sync uses the same Rust commit path on all three platforms. The worker
+validates private staged files before taking the library lease. A new file is
+renamed into managed storage on the same volume. An existing archive keeps its
+original identity. A no-op reading record can skip publication only when both
+catalog and config already match, including its revision or an untouched
+zero position. Changed positions still pass membership and version checks.
+
+Desktop cancellation keeps the receiver until the old worker exits. A commit
+already started can finish. Refresh the shelf in that case and suppress the
+obsolete viewport offer and follow-up phase. This prevents overlapping workers
+from using the same staging directory.
+
+For iOS nearby sync, the session snapshots identities, titles, sizes, progress
+and activity. The outbound catalog uses cached hashes where available. The
+sender rechecks membership before opening each requested EPUB and verifies
+the bytes before sending. Only incoming files occupy the temporary shelf.
+
+Regression checks hold the Android disk worker during a burst of page turns,
+flush the iOS writer before reopening the shelf, and invalidate the desktop
+journal during a background import. Check a local annotation edit made after
+worker completion but before the UI receives its result.
+
+When profiling, report UI dispatch, worker time and frame latency separately.
+Include the number of books, changed positions and downloaded bytes. An idle
+sync exercises bookkeeping but cannot predict large imports or network delay.
 
 ## Archive and permanent deletion
 

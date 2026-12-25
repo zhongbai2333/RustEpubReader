@@ -130,7 +130,7 @@ impl ReaderApp {
                 || ctx.memory(|m| m.is_popup_open(egui::Id::new("reader_quick_menu"))),
             over_bar || over_return || tools_busy || (focused && pointer_down),
         );
-        if !tools_busy && (self.page_curl.busy() || self.page_anim_progress < 1.) {
+        if !tools_busy && (self.page_curl.busy() || self.page_transition.is_some()) {
             self.reader_chrome.visible = false;
             self.reader_chrome.hover_since = None;
         }

@@ -15,6 +15,13 @@ impl Drop for SearchTask {
     }
 }
 impl ReaderApp {
+    pub(crate) fn reset_book_search(&mut self) {
+        self.search_query.clear();
+        self.search_task = None;
+        self.search_results.clear();
+        self.search_selected = None;
+    }
+
     /// Render the search side-panel.
     pub fn render_search_panel(&mut self, ctx: &egui::Context) {
         if let Some(task) = &self.search_task {
@@ -52,6 +59,11 @@ impl ReaderApp {
                             .hint_text(self.i18n.t("search.placeholder"))
                             .desired_width(ui.available_width() - 100.0),
                     );
+                    if resp.changed() {
+                        self.search_task = None;
+                        self.search_results.clear();
+                        self.search_selected = None;
+                    }
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         run_search = true;
                     }
@@ -101,8 +113,8 @@ impl ReaderApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
-                            let results = self.search_results.clone();
-                            for (idx, result) in results.iter().enumerate() {
+                            let mut target = None;
+                            for (idx, result) in self.search_results.iter().enumerate() {
                                 let selected = self.search_selected == Some(idx);
                                 let resp = ui.selectable_label(
                                     selected,
@@ -110,17 +122,22 @@ impl ReaderApp {
                                 );
                                 if resp.clicked() {
                                     self.search_selected = Some(idx);
-                                    self.navigate_reader(
-                                        super::reader_navigation::ReaderLocation {
-                                            chapter: result.chapter_index,
-                                            block: result.block_index,
-                                            char_offset: 0,
-                                        },
-                                        super::reader_navigation::NavigationKind::Local,
-                                    );
+                                    target = Some(super::reader_navigation::ReaderLocation {
+                                        chapter: result.chapter_index,
+                                        block: result.block_index,
+                                        char_offset: result.char_offset,
+                                    });
                                 }
                             }
+                            if let Some(location) = target {
+                                self.navigate_reader(
+                                    location,
+                                    super::reader_navigation::NavigationKind::Local,
+                                );
+                            }
                         });
+                } else if self.search_task.is_some() {
+                    ui.spinner();
                 } else if !self.search_query.is_empty() {
                     ui.label(self.i18n.t("search.no_results"));
                 }

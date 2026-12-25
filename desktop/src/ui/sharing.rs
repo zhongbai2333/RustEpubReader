@@ -191,7 +191,7 @@ impl ReaderApp {
                 ui.add_space(4.0);
             }
             if let Some(peer) = peer_to_pair {
-                // Check if already paired 鈥?skip PIN dialog
+                // Skip the PIN dialog for paired devices.
                 let is_paired = self
                     .peer_store
                     .lock()

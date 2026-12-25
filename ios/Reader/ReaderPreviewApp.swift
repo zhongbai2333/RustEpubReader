@@ -34,7 +34,8 @@ import UniformTypeIdentifiers
     } }
     @ViewBuilder private var home: some View {
         #if DEBUG
-        if CommandLine.arguments.contains("--verify-parity-ui") {NativeParityUITestHost()}
+        if CommandLine.arguments.contains("--verify-floating-ui") { FloatingVerificationHost() }
+        else if CommandLine.arguments.contains("--verify-parity-ui") {NativeParityUITestHost()}
         else if CommandLine.arguments.contains("--verify-txt-import-ui") {TxtImportUITestHost()}
         else if CommandLine.arguments.contains("--verify-reduced-motion-ui") {ReaderMotionUITestHost()}
         else if CommandLine.arguments.contains("--verify-selection-ui") {ReaderSelectionUITestHost().ignoresSafeArea()}
@@ -47,6 +48,7 @@ import UniformTypeIdentifiers
     private var ordinaryHome: some View { AppHome().task {
         #if DEBUG
         if CommandLine.arguments.contains("--verify-fonts") { await FontsRuntimeCheck.run() }
+        if CommandLine.arguments.contains("--verify-floating") { SpeechRuntimeCheck.verifyFloating() }
         if CommandLine.arguments.contains("--verify-speech") { await SpeechRuntimeCheck.run() }
         #endif
     } }

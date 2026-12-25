@@ -19,22 +19,12 @@ runs:
               sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
               . /etc/os-release
               package_names=$(printf '%s\n' "${packages[@]}" | sort -u)
-              versions=""
-              for package in ${package_names}; do
-                # Drain policy output: exiting awk early makes recent APT
-                # report a broken pipe as exit 100 under pipefail.
-                candidate=$(LC_ALL=C apt-cache policy "$package" | awk '/Candidate:/ {print $2}')
-                if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
-                  echo "No install candidate for $package" >&2
-                  exit 1
-                fi
-                versions+="$package=$candidate"$'\n'
-              done
+              versions=$(bash "$GITHUB_ACTION_PATH/resolve-versions.sh" <<< "$package_names")
               names_hash=$(printf '%s' "$package_names" | sha256sum | cut -d' ' -f1)
               # Include the dependency plan, not just meta-package versions:
               # libclang-dev may stay unchanged while libclang-*-dev changes.
               plan=$(sudo env LC_ALL=C apt-get --print-uris --download-only --yes install "${packages[@]}")
-              versions_hash=$(printf '%s\n%s' "$versions" "$plan" | sha256sum | cut -d' ' -f1)
+              versions_hash=$(printf '%s\n\n%s' "$versions" "$plan" | sha256sum | cut -d' ' -f1)
               echo "prefix=apt-v1-${ID}-${VERSION_ID}-$(dpkg --print-architecture)-${names_hash}" >> "$GITHUB_OUTPUT"
               echo "versions=$versions_hash" >> "$GITHUB_OUTPUT"
               mkdir -p "$RUNNER_TEMP/reader-apt-archives/partial"

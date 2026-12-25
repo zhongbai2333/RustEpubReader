@@ -131,12 +131,7 @@ pub(super) fn parse_document_blocks(
     let last_offset = (leading..end)
         .rev()
         .find(|i| !media.contains(i))
-        .map(|i| match &blocks[i] {
-            ContentBlock::Paragraph { spans, .. } | ContentBlock::Heading { spans, .. } => {
-                spans.iter().map(|s| s.text.chars().count()).sum()
-            }
-            _ => 0,
-        })
+        .map(|i| blocks[i].scalar_len())
         .unwrap_or(0);
     let mut source = 0;
     blocks
@@ -167,9 +162,27 @@ fn supplement_images(
     chapter_path: &str,
     resources: &HashMap<String, Vec<u8>>,
     media: &mut Vec<usize>,
+    mut text: Option<ContentBlock>,
 ) {
-    let selector = Selector::parse("img, image, svg").expect("valid selector");
-    for image in parent.select(&selector) {
+    // Keep each canonical paragraph intact, including its bookmark offsets.
+    // Emit its text at the first visible text node so trailing pictures stay
+    // behind it and leading pictures keep their document order.
+    for child in parent.descendants() {
+        if text.is_some()
+            && matches!(child.value(), scraper::Node::Text(t) if !t.trim().is_empty())
+            && !child
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|a| matches!(a.value().name(), "script" | "style" | "svg"))
+        {
+            blocks.extend(text.take());
+        }
+        let Some(image) = ElementRef::wrap(child) else {
+            continue;
+        };
+        if !matches!(image.value().name(), "img" | "image" | "svg") {
+            continue;
+        }
         let node = image.value();
         if node.name() == "svg" {
             if image
@@ -200,6 +213,7 @@ fn supplement_images(
             });
         }
     }
+    blocks.extend(text);
 }
 
 fn collect_blocks(
@@ -216,7 +230,32 @@ fn collect_blocks(
                 let tag: &str = &elem.name.local;
                 if let Some(elem_ref) = ElementRef::wrap(child) {
                     match tag {
-                        "p" | "figcaption" | "cite" => {
+                        "p" | "figcaption" | "cite" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            let heading = tag.starts_with('h');
+                            let style = if heading {
+                                InlineStyle::Bold
+                            } else {
+                                InlineStyle::Normal
+                            };
+                            let spans = collect_spans(elem_ref, style, None);
+                            let anchor_id = elem.attr("id").map(str::to_owned);
+                            let text =
+                                (has_visible_text(&spans) || anchor_id.is_some()).then(|| {
+                                    if heading {
+                                        ContentBlock::Heading {
+                                            native_style: Default::default(),
+                                            level: tag.as_bytes()[1] - b'0',
+                                            spans,
+                                            anchor_id,
+                                        }
+                                    } else {
+                                        ContentBlock::Paragraph {
+                                            native_style: Default::default(),
+                                            spans,
+                                            anchor_id,
+                                        }
+                                    }
+                                });
                             if render {
                                 supplement_images(
                                     elem_ref,
@@ -224,45 +263,10 @@ fn collect_blocks(
                                     chapter_path,
                                     image_resources,
                                     media,
+                                    text,
                                 );
-                            }
-                            let spans = collect_spans(elem_ref, InlineStyle::Normal, None);
-                            let anchor_id = elem.attr("id").map(|s| s.to_string());
-                            if has_visible_text(&spans) {
-                                blocks.push(ContentBlock::Paragraph {
-                                    spans,
-                                    anchor_id,
-                                    native_style: Default::default(),
-                                });
-                            } else if anchor_id.is_some() {
-                                // Keep empty paragraph if it has an anchor id (e.g. review placeholder)
-                                blocks.push(ContentBlock::Paragraph {
-                                    spans,
-                                    anchor_id,
-                                    native_style: Default::default(),
-                                });
-                            }
-                        }
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            if render {
-                                supplement_images(
-                                    elem_ref,
-                                    blocks,
-                                    chapter_path,
-                                    image_resources,
-                                    media,
-                                );
-                            }
-                            let level = (tag.as_bytes()[1] - b'0').clamp(1, 6);
-                            let spans = collect_spans(elem_ref, InlineStyle::Bold, None);
-                            let anchor_id = elem.attr("id").map(|s| s.to_string());
-                            if has_visible_text(&spans) || anchor_id.is_some() {
-                                blocks.push(ContentBlock::Heading {
-                                    native_style: Default::default(),
-                                    level,
-                                    spans,
-                                    anchor_id,
-                                });
+                            } else {
+                                blocks.extend(text);
                             }
                         }
                         "hr" => blocks.push(ContentBlock::Separator),
@@ -286,6 +290,7 @@ fn collect_blocks(
                                     chapter_path,
                                     image_resources,
                                     media,
+                                    None,
                                 );
                             }
                             collect_list(elem_ref, blocks, tag == "ol");
@@ -351,6 +356,7 @@ fn collect_blocks(
                                     chapter_path,
                                     image_resources,
                                     media,
+                                    None,
                                 );
                             }
                             collect_table(elem_ref, blocks);
@@ -429,6 +435,13 @@ fn collect_blocks(
                                     media,
                                 );
                             } else {
+                                let spans = collect_spans(elem_ref, InlineStyle::Normal, None);
+                                let text =
+                                    has_visible_text(&spans).then_some(ContentBlock::Paragraph {
+                                        native_style: Default::default(),
+                                        spans,
+                                        anchor_id: None,
+                                    });
                                 if render {
                                     supplement_images(
                                         elem_ref,
@@ -436,15 +449,10 @@ fn collect_blocks(
                                         chapter_path,
                                         image_resources,
                                         media,
+                                        text,
                                     );
-                                }
-                                let spans = collect_spans(elem_ref, InlineStyle::Normal, None);
-                                if has_visible_text(&spans) {
-                                    blocks.push(ContentBlock::Paragraph {
-                                        native_style: Default::default(),
-                                        spans,
-                                        anchor_id: None,
-                                    });
+                                } else {
+                                    blocks.extend(text);
                                 }
                             }
                         }
@@ -663,6 +671,23 @@ mod rendering_tests {
         assert_eq!(text(&rendered[4].2), text(&original[3]));
         assert!(matches!(rendered[1].2, ContentBlock::Image { .. }));
     }
+    #[test]
+    fn pictures_before_and_after_nested_text_keep_their_order() {
+        let resources = HashMap::from([("img.png".to_string(), vec![1, 2, 3])]);
+        let html = "<body><p> <img src='img.png' alt='one'/><b>正文</b><span><img src='img.png' alt='two'/></span></p><p>续文</p></body>";
+        let rendered = parse_render_blocks(html, "c.xhtml", &resources);
+        assert_eq!(rendered.len(), 4);
+        assert_eq!(text(&rendered[1].2), "正文");
+        assert_eq!(text(&rendered[3].2), "续文");
+        assert_eq!((rendered[1].0, rendered[3].0), (0, 1));
+        assert!(
+            matches!(&rendered[0].2, ContentBlock::Image { alt: Some(alt), .. } if alt == "one")
+        );
+        assert!(
+            matches!(&rendered[2].2, ContentBlock::Image { alt: Some(alt), .. } if alt == "two")
+        );
+    }
+
     #[test]
     fn media_does_not_resurrect_trimmed_canonical_blank_lines() {
         let mut images = HashMap::new();

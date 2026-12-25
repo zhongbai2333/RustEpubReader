@@ -42,6 +42,8 @@ pub(super) fn chapter(
     }
     let loaded = book.loaded_chapter(idx)?;
     let chapter = &loaded.chapter;
+    let reviews = book.review_chapter_indices.contains(&idx);
+    let repeated_heading = chapter.repeated_opening_heading();
     let blocks: Vec<Value> = chapter
         .blocks
         .iter()
@@ -51,7 +53,7 @@ pub(super) fn chapter(
                 reader_core::epub::ContentBlock::Paragraph {
                     spans, anchor_id, ..
                 } => {
-                    serde_json::json!({
+                    let mut paragraph = serde_json::json!({
                         "type": "paragraph",
                         "spans": spans.iter().map(|s| serde_json::json!({
                             "text": s.text,
@@ -59,7 +61,15 @@ pub(super) fn chapter(
                             "linkUrl": s.link_url,
                         })).collect::<Vec<_>>(),
                         "anchor_id": anchor_id,
-                    })
+                    });
+                    if reviews {
+                        if let Some(card) =
+                            reader_core::epub::ReviewCard::parse(&block.source_text())
+                        {
+                            paragraph["review"] = json!(card);
+                        }
+                    }
+                    paragraph
                 }
                 reader_core::epub::ContentBlock::Heading {
                     level,
@@ -69,6 +79,7 @@ pub(super) fn chapter(
                 } => {
                     serde_json::json!({
                         "type": "heading",
+                        "repeatsTitle": repeated_heading == Some(block_index),
                         "level": level,
                         "spans": spans.iter().map(|s| serde_json::json!({
                             "text": s.text,
@@ -170,6 +181,55 @@ pub extern "C" fn Java_com_zhongbai233_epub_reader_RustBridge_imageBytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floating_title_hint_preserves_the_only_heading_and_book_indices() {
+        let mut book = EpubBook::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/native-typography.epub"
+        ))
+        .unwrap();
+        let opening = &mut book.chapters[0];
+        let text = opening.blocks[0].source_text();
+        opening.title = format!("　{text} ");
+        opening
+            .blocks
+            .insert(0, reader_core::epub::ContentBlock::BlankLine);
+        let data = chapter(&book, 0, None).unwrap();
+        assert_eq!(data["blocks"][1]["repeatsTitle"], true);
+        book.chapters[0].blocks.truncate(2);
+        let data = chapter(&book, 0, None).unwrap();
+        assert_eq!(data["blocks"][1]["repeatsTitle"], false);
+    }
+
+    #[test]
+    fn review_payload_keeps_original_spans_and_only_marks_review_chapters() {
+        let mut book = EpubBook::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/native-typography.epub"
+        ))
+        .unwrap();
+        let text = "1. 甲|乙 作者：读者 | 时间：1234 | 赞：3";
+        book.chapters[0].blocks = vec![reader_core::epub::ContentBlock::Paragraph {
+            native_style: Default::default(),
+            anchor_id: None,
+            spans: vec![reader_core::epub::TextSpan {
+                text: text.into(),
+                style: reader_core::epub::InlineStyle::Normal,
+                link_url: None,
+                correction: None,
+            }],
+        }];
+        assert!(chapter(&book, 0, None).unwrap()["blocks"][0]
+            .get("review")
+            .is_none());
+        book.review_chapter_indices.insert(0);
+        let data = chapter(&book, 0, None).unwrap();
+        assert_eq!(
+            data["blocks"][0]["review"],
+            json!({"content":"甲|乙","author":"读者","timestamp":"1234","likes":3})
+        );
+        assert_eq!(data["blocks"][0]["spans"][0]["text"], text);
+    }
     #[test]
     fn android_resource_header_is_exact_legacy_wire_after_resolving_images() {
         let book = Arc::new(

@@ -184,3 +184,46 @@ final class ReaderSelectionUITests:XCTestCase {
         settings.terminate()
     }
 }
+
+/// Run only on an isolated PiP-capable iPad simulator with the verification host.
+final class FloatingReaderUITests: XCTestCase {
+    @MainActor func testSystemSkipButtons() throws { try checkButtons(large: false) }
+    @MainActor func testLargeTextButtons() throws { try checkButtons(large: true) }
+
+    @MainActor private func checkButtons(large: Bool) throws {
+        let app = XCUIApplication(bundleIdentifier: "local.reader.floating")
+        guard app.state != .unknown else { throw XCTSkip("Requires local.reader.floating") }
+        app.launchArguments = ["--verify-floating-ui"] + (large ? ["--floating-large"] : [])
+        let next = large ? "Offset 24" : "Offset 59"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Ready"].waitForExistence(timeout: 12))
+        sleep(3)
+        let first = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        first.name = "Reader and system controls"; first.lifetime = .keepAlways; add(first)
+        let bounds = app.frame
+        guard bounds.width > 900 && bounds.height > bounds.width else { throw XCTSkip("Requires portrait iPad") }
+        // Initial placement on a clean portrait iPad. Cross-check with the
+        // rendered text offset so a touch on the app never counts as a pass.
+        let top = app.coordinate(withNormalizedOffset: .zero)
+        top.withOffset(CGVector(dx: bounds.width * 0.914, dy: bounds.height * 0.125)).tap()
+        XCTAssertTrue(app.staticTexts[next].waitForExistence(timeout: 4))
+        top.withOffset(CGVector(dx: bounds.width * 0.707, dy: bounds.height * 0.125)).tap()
+        XCTAssertTrue(app.staticTexts["Offset 0"].waitForExistence(timeout: 4))
+        if !large {
+            let forward = top.withOffset(CGVector(dx: bounds.width * 0.914, dy: bounds.height * 0.125))
+            let back = top.withOffset(CGVector(dx: bounds.width * 0.707, dy: bounds.height * 0.125))
+            forward.tap()
+            XCTAssertTrue(app.staticTexts[next].waitForExistence(timeout: 4))
+            forward.tap()
+            XCTAssertTrue(app.staticTexts["Second chapter"].waitForExistence(timeout: 4))
+            back.tap()
+            XCTAssertTrue(app.staticTexts[next].waitForExistence(timeout: 4))
+            back.tap()
+            XCTAssertTrue(app.staticTexts["Offset 0"].waitForExistence(timeout: 4))
+        }
+        // Resume and wait for a timed page turn without tapping a skip button.
+        let play = top.withOffset(CGVector(dx: bounds.width * 0.81, dy: bounds.height * 0.125))
+        play.tap()
+        XCTAssertTrue(app.staticTexts[next].waitForExistence(timeout: 9))
+    }
+}

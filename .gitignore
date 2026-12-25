@@ -14,15 +14,13 @@ target/
 # RustRover / IntelliJ / Android Studio
 .idea/
 
-# Added by cargo
-/target
-
 # Android build outputs
 android/.gradle/
 android/.kotlin/
 android/build/
 android/app/build/
 android/app/bin/
+android/app/src/main/jniLibs/
 android/pagecurl/build/
 
 # Android local configuration (contains machine-specific SDK path)
@@ -32,33 +30,48 @@ android/local.properties
 *.keystore
 *.jks
 
-# VS Code
+# Local editor and Finder state
 .vscode/
+.DS_Store
 
-library.json
-peers.json
-settings.json
+# Local library, recovery snapshots and device identity
 books/
+models/
+library.json
+settings.json
+peers.json
+annotation-device.json
+book-lifecycle.json
+deleted-local-books.json
+deleted-local-books.json.tmp
+reading-navigation/
+.library-access.lock
+.library-restore/
+.backup-staging-*/
+*.readerbackup
+*.json.bak
+*.json.corrupt.*
+# Interrupted atomic writes from core/src/storage.rs
+*.????????-????-????-????-????????????.tmp
+.epub-import-*.tmp
 .cache/shelf-covers-v1/
 .cache/chapter-index/
-.epub-import-*.tmp
-models/
-android/app/src/main/jniLibs/
-# Device-local sync journal (no credentials)
+/fonts/
+
+# Sync state, annotation cache and temporary book transfers
+github-token.json
 github-sync-local.json
 github-sync-local.json.tmp
 github-sync-staging/
-
-# Device-local reading history and temporary encrypted book shares
+github-sync-transfers/
+github-sync-chunks/
+github-annotations/
+pin-staging/
 reading-activity.json
 reading-activity.json.tmp
 book-share-history.json
 .book-share-history-*.tmp
 .book-share-tmp/
-
-# Device-local failed-transfer queue
-github-sync-transfers/
-github-sync-chunks/
 
 # Xcode user state, local build products and downloaded iOS runtime
 **/xcuserdata/

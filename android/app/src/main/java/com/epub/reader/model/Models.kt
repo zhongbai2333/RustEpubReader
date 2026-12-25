@@ -19,6 +19,9 @@ data class TextSpan(
     val linkUrl: String? = null
 )
 
+@Serializable
+data class ReviewCard(val content: String, val author: String, val timestamp: String, val likes: Long)
+
 /** 内容块 — 对应 Rust 版本的 ContentBlock */
 @Serializable
 sealed class ContentBlock {
@@ -28,7 +31,8 @@ sealed class ContentBlock {
         val level: Int,
         val spans: List<TextSpan>,
         @SerialName("anchor_id") val anchor_id: String? = null,
-        @SerialName("native_style") val nativeStyle: NativeStyle = NativeStyle()
+        @SerialName("native_style") val nativeStyle: NativeStyle = NativeStyle(),
+        val repeatsTitle: Boolean = false
     ) : ContentBlock()
 
     @Serializable
@@ -36,7 +40,8 @@ sealed class ContentBlock {
     data class Paragraph(
         val spans: List<TextSpan>,
         @SerialName("anchor_id") val anchor_id: String? = null,
-        @SerialName("native_style") val nativeStyle: NativeStyle = NativeStyle()
+        @SerialName("native_style") val nativeStyle: NativeStyle = NativeStyle(),
+        val review: ReviewCard? = null
     ) : ContentBlock()
 
     @Serializable
@@ -210,7 +215,8 @@ data class SearchResult(
     val blockIndex: Int,
     val context: String,
     val matchStart: Int,
-    val matchLen: Int
+    val matchLen: Int,
+    val charOffset: Int = 0,
 )
 
 /** 书签 */

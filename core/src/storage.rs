@@ -61,37 +61,35 @@ fn publish(
     result.map_err(|e| format!("Cannot save {}: {e}", path.display()))
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>, String> {
-    let bytes = match fs::read(path) {
+/// Missing primary files represent new/deleted state. Only recover invalid JSON,
+/// never a deliberate deletion or an I/O error. Keep the exact validated bytes
+/// so a subsequent save cannot back up a different, unvalidated file.
+fn load_snapshot<T: DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>, String> {
+    let original = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
     };
+    if let Ok(value) = serde_json::from_slice(&original) {
+        return Ok(Some((value, original)));
+    }
+    let backup = backup_path(path);
+    let bytes = fs::read(&backup).map_err(|e| {
+        format!(
+            "Invalid stored data: {}. Cannot read backup: {e}",
+            path.display()
+        )
+    })?;
     let value = serde_json::from_slice(&bytes)
-        .map_err(|_| format!("Invalid stored data: {}", path.display()))?;
+        .map_err(|_| format!("Invalid stored data: {}", backup.display()))?;
+    let evidence = path.with_extension(format!("json.corrupt.{}", uuid::Uuid::new_v4()));
+    replace(&evidence, &original)?;
+    replace(path, &bytes)?;
     Ok(Some((value, bytes)))
 }
 
-/// Missing primary files represent new/deleted state. A backup alone must not
-/// resurrect a deliberately deleted record. Recovery is only for damaged JSON.
 pub fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
-    match read::<T>(path) {
-        Ok(value) => Ok(value.map(|(value, _)| value)),
-        Err(error) => {
-            // Permission and IO errors must not be treated as corruption.
-            let original = fs::read(path).map_err(|_| error.clone())?;
-            if serde_json::from_slice::<T>(&original).is_ok() {
-                return Err(error);
-            }
-            let Some((value, bytes)) = read::<T>(&backup_path(path))? else {
-                return Err(error);
-            };
-            let evidence = path.with_extension(format!("json.corrupt.{}", uuid::Uuid::new_v4()));
-            replace(&evidence, &original)?;
-            replace(path, &bytes)?;
-            Ok(Some(value))
-        }
-    }
+    Ok(load_snapshot(path)?.map(|(value, _)| value))
 }
 
 /// Retain the previous schema-valid snapshot before publishing a new one.
@@ -100,13 +98,9 @@ pub fn save<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> Result<(
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|e| format!("Cannot encode stored data: {e}"))?;
     let _: T = serde_json::from_slice(&bytes).map_err(|_| "Invalid stored data")?;
-    if load::<T>(path)?.is_some() {
-        let old = fs::read(path).map_err(|e| e.to_string())?;
-        replace(&backup_path(path), &old)?;
-    } else {
-        // A first successful save also has a recovery copy.
-        replace(&backup_path(path), &bytes)?;
-    }
+    // The first save is its own recovery copy.
+    let previous = load_snapshot::<T>(path)?.map(|(_, old)| old);
+    replace(&backup_path(path), previous.as_deref().unwrap_or(&bytes))?;
     replace(path, &bytes)
 }
 

@@ -445,3 +445,16 @@ internal fun shouldRenderChapterTitle(chapter: Chapter): Boolean {
     if (Regex("^第\\s*\\d+\\s*章$").matches(chapterText)) return false
     return headingText != chapterText
 }
+
+/** A backwards chapter handoff shows the last spread. A forwards handoff
+ * starts at page zero even while the pager still reports the old slot. */
+internal fun visiblePageRange(count: Int, columns: Int, slot: Int, transition: Int): IntRange {
+    if (count <= 0) return IntRange.EMPTY
+    val first = when {
+        transition < 0 -> (count - 1) / columns * columns
+        transition > 0 -> 0
+        else -> slot * columns
+    }
+    if (first !in 0 until count) return IntRange.EMPTY
+    return first until minOf(first + columns, count)
+}

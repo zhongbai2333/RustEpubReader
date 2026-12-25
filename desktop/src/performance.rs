@@ -94,8 +94,7 @@ impl ReaderPerformance {
         app.current_char_offset = 0;
         app.reader_layout_anchor = None;
         app.pages_dirty = true;
-        app.page_curl.clear();
-        app.reader_render_blocks = None;
+        app.cancel_page_turn();
         self.jump = Instant::now();
         self.turn = 0;
         self.ready_frames = 0;
@@ -144,7 +143,7 @@ impl ReaderPerformance {
             self.last_frame = Some(now);
             self.cpu.push(cpu_ms);
             if let Some(started) = self.turn_started {
-                if ready && !app.page_curl.busy() && app.page_anim_progress >= 1.0 {
+                if ready && !app.page_curl.busy() && app.page_transition.is_none() {
                     if (app.current_chapter, app.current_page) == self.turn_source {
                         self.write(app, false);
                         return true;
@@ -205,8 +204,7 @@ impl ReaderPerformance {
                 app.current_chapter = self.walk;
                 app.current_page = 0;
                 app.pages_dirty = true;
-                app.reader_render_blocks = None;
-                app.page_curl.clear();
+                app.cancel_page_turn();
                 self.walk_frame = 1;
             } else if ready {
                 self.walk_frame += 1;

@@ -62,23 +62,12 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ReadingAppearanceSettings(value: ReadingAppearance, activeDark: Boolean, sensorAvailable: Boolean, fontSize: Float, fontFamily: FontFamily, onChange: (ReadingAppearance) -> Unit, showLegacyMode: Boolean = true) {
+internal fun ReadingAppearanceSettings(value: ReadingAppearance, activeDark: Boolean, fontSize: Float, fontFamily: FontFamily, onChange: (ReadingAppearance) -> Unit) {
     var editing by remember { mutableStateOf<ReadingStyle?>(null) }
     val context = LocalContext.current
     remember(context) { ReaderAppearanceImages.configure(context) }
-    if(!showLegacyMode) Text(I18n.t("appearance.styles"), style = MaterialTheme.typography.labelLarge)
+    Text(I18n.t("appearance.styles"), style = MaterialTheme.typography.labelLarge)
     ReadingAppearanceSample(value.style.variant(activeDark), fontSize, fontFamily)
-    if(showLegacyMode) {
-    Text(I18n.t("appearance.mode"), style = MaterialTheme.typography.labelLarge)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ReadingDisplayMode.entries.forEach { mode ->
-            FilterChip(selected = value.mode == mode, onClick = { onChange(value.copy(mode = mode)) }, label = { Text(I18n.t("appearance.mode_${mode.name}")) }, modifier = Modifier.weight(1f))
-        }
-    }
-    if(value.mode == ReadingDisplayMode.automatic) Text(I18n.t(if(sensorAvailable) "appearance.ambient" else "appearance.fallback"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if(value.mode == ReadingDisplayMode.automatic) Text(I18n.t(if(activeDark) "appearance.current_dark" else "appearance.current_light"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    if(showLegacyMode) Text(I18n.t("appearance.styles"), style = MaterialTheme.typography.labelLarge)
     val minimumCardWidth = (86 * LocalDensity.current.fontScale).dp
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp), maxItemsInEachRow = 3) {
         value.choices.forEach { style ->
@@ -286,17 +275,17 @@ internal object ReaderAppearanceImages {
 }
 
 
-private object ReaderColorPalette {
+internal object ReaderColorPalette {
     val paper = listOf(0xFFF7F2E8,0xFFFFFFFF,0xFFF1F3F5,0xFFE2EADC,0xFFEEDDC4,0xFFE7EFF7,0xFFF3E6EA,0xFFE8E2F0,0xFF1A1A1C,0xFF24262B,0xFF1D2823,0xFF29241E).map { it.toInt() }
     val ink = listOf(0xFF1A1A1A,0xFF2D2D2D,0xFF5B4636,0xFF314C3B,0xFF284B63,0xFF604A70,0xFF7C3E45,0xFF7A5726,0xFFDCDCDC,0xFFE6E6E6,0xFFF1EAD8,0xFFFFFFFF).map { it.toInt() }
 }
-@Composable private fun AppearanceColorButton(color: Int, label: String, open: () -> Unit) {
+@Composable internal fun AppearanceColorButton(color: Int, label: String, open: () -> Unit) {
     IconButton(onClick=open, modifier=Modifier.size(48.dp).semantics { contentDescription=I18n.t("settings.custom")+" · "+label }) {
         Box(Modifier.size(30.dp).background(Color(color),RoundedCornerShape(8.dp)).border(1.dp,MaterialTheme.colorScheme.outline,RoundedCornerShape(8.dp)))
     }
 }
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun AppearanceColorPicker(initial: Int, title: String, presets: List<Int>, onDismiss: () -> Unit, onChoose: (Int) -> Unit) {
+@Composable internal fun AppearanceColorPicker(initial: Int, title: String, presets: List<Int>, onDismiss: () -> Unit, onChoose: (Int) -> Unit) {
     val initialHsv = remember(initial) { FloatArray(3).also { android.graphics.Color.colorToHSV(initial,it) } }
     var hue by remember(initial) { mutableFloatStateOf(initialHsv[0]) }
     var saturation by remember(initial) { mutableFloatStateOf(initialHsv[1]) }

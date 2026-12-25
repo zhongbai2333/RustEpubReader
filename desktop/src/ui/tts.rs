@@ -2,6 +2,7 @@
 use crate::app::{ReaderApp, TtsAudioResultSlot};
 use eframe::egui;
 use egui::{Color32, Vec2};
+use msedge_tts::tts::client::SynthesizedAudio;
 use reader_core::epub::ContentBlock;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -68,16 +69,17 @@ fn page_for_block(ranges: &[(usize, usize)], block: usize, dual_column: bool) ->
         .map(|page| if dual_column { page - page % 2 } else { page })
 }
 
-fn next_readable_block(blocks: &[ContentBlock], from: usize) -> usize {
-    blocks[from.min(blocks.len())..]
+// An empty paragraph can carry a bookmark but has nothing to synthesize.
+fn is_readable(block: &ContentBlock) -> bool {
+    block.text_runs().any(|run| !run.trim().is_empty())
+}
+
+fn next_readable_block(blocks: &[ContentBlock], from: usize) -> Option<usize> {
+    blocks
+        .get(from..)?
         .iter()
-        .position(|block| {
-            matches!(
-                block,
-                ContentBlock::Paragraph { .. } | ContentBlock::Heading { .. }
-            )
-        })
-        .map_or(blocks.len(), |offset| from + offset)
+        .position(is_readable)
+        .map(|offset| from + offset)
 }
 
 fn text_from_char(text: &str, char_offset: usize) -> String {
@@ -136,17 +138,7 @@ impl ReaderApp {
                     .corner_radius(super::design::Geometry::RADIUS)
                     .min_size(Vec2::splat(super::design::Geometry::CONTROL_HEIGHT));
                     if ui.add(pause_btn).on_hover_text(pause_tip).clicked() {
-                        if self.tts_paused {
-                            if let Some(sink) = &self.tts_audio_sink {
-                                sink.play();
-                            }
-                            self.tts_paused = false;
-                        } else {
-                            if let Some(sink) = &self.tts_audio_sink {
-                                sink.pause();
-                            }
-                            self.tts_paused = true;
-                        }
+                        self.tts_toggle_pause();
                     }
 
                     let stop_btn = egui::Button::new(egui::RichText::new("⏹").size(14.0))
@@ -308,26 +300,60 @@ impl ReaderApp {
         self.tts_playing = true;
         self.tts_paused = false;
         self.tts_follow_view = true;
-        self.tts_current_chapter = chapter;
-        self.tts_current_block = self.tts_next_readable_block(chapter, block);
-        self.tts_current_char = if self.tts_current_block == block {
+        let Some((start_chapter, start_block)) = self.tts_next_readable_position(chapter, block)
+        else {
+            self.push_feedback_log("[TTS] no readable blocks remaining");
+            self.tts_stop_playback();
+            return;
+        };
+        self.tts_current_chapter = start_chapter;
+        self.tts_current_block = start_block;
+        self.tts_current_char = if (start_chapter, start_block) == (chapter, block) {
             char_offset
         } else {
             0
         };
-        if let Some(total) = self.tts_block_count(chapter) {
-            self.push_feedback_log(format!(
-                "[TTS] chapter {} has {} blocks, first readable={}",
-                chapter, total, self.tts_current_block
-            ));
-            if self.tts_current_block >= total {
-                self.push_feedback_log("[TTS] no readable blocks in chapter");
-                self.tts_stop_playback();
-                return;
-            }
-        }
         self.tts_follow_current_position();
         self.tts_synthesize_current_block();
+    }
+
+    pub(crate) fn tts_toggle_pause(&mut self) {
+        if let Some(sink) = &self.tts_audio_sink {
+            if self.tts_paused {
+                sink.play();
+            } else {
+                sink.pause();
+            }
+        }
+        self.tts_paused = !self.tts_paused;
+    }
+
+    pub(crate) fn floating_skip_speech(&mut self, direction: i32) {
+        let chapter = self.tts_current_chapter;
+        let block = self.tts_current_block;
+        let target = if direction > 0 {
+            self.tts_next_readable_position(chapter, block + 1)
+        } else {
+            (0..=chapter).rev().find_map(|ch| {
+                let content = self.book.as_ref()?.chapter(ch).ok()?;
+                let end = if ch == chapter {
+                    block.min(content.blocks.len())
+                } else {
+                    content.blocks.len()
+                };
+                content.blocks[..end]
+                    .iter()
+                    .rposition(is_readable)
+                    .map(|idx| (ch, idx))
+            })
+        };
+        if let Some((ch, idx)) = target {
+            let paused = self.tts_paused;
+            self.tts_start_from_position(ch, idx, 0);
+            if paused && self.tts_playing {
+                self.tts_paused = true;
+            }
+        }
     }
 
     pub fn tts_stop_playback(&mut self) {
@@ -363,29 +389,15 @@ impl ReaderApp {
         }
     }
 
-    /// Return the total number of blocks in a chapter.
-    fn tts_block_count(&self, chapter: usize) -> Option<usize> {
-        self.book
-            .as_ref()
-            .and_then(|b| b.chapter(chapter).ok().map(|ch| ch.blocks.len()))
-    }
-
-    /// Starting from `from`, find the next block index that is a Paragraph or Heading.
-    fn tts_next_readable_block(&self, chapter: usize, from: usize) -> usize {
-        self.book
-            .as_ref()
-            .and_then(|book| book.chapter(chapter).ok())
-            .map_or(0, |chapter| next_readable_block(&chapter.blocks, from))
-    }
-
     fn tts_next_readable_position(
         &self,
         mut chapter: usize,
         mut from: usize,
     ) -> Option<(usize, usize)> {
+        let book = self.book.as_ref()?;
         while chapter < self.total_chapters() {
-            let block = self.tts_next_readable_block(chapter, from);
-            if block < self.tts_block_count(chapter).unwrap_or(0) {
+            let content = book.chapter(chapter).ok()?;
+            if let Some(block) = next_readable_block(&content.blocks, from) {
                 return Some((chapter, block));
             }
             chapter += 1;
@@ -398,19 +410,8 @@ impl ReaderApp {
     fn tts_block_text(&self, chapter: usize, block_idx: usize) -> String {
         self.book
             .as_ref()
-            .and_then(|b| {
-                b.chapter(chapter).ok().and_then(|ch| {
-                    ch.blocks.get(block_idx).map(|block| match block {
-                        reader_core::epub::ContentBlock::Paragraph { spans, .. } => {
-                            spans.iter().map(|s| s.text.as_str()).collect::<String>()
-                        }
-                        reader_core::epub::ContentBlock::Heading { spans, .. } => {
-                            spans.iter().map(|s| s.text.as_str()).collect::<String>()
-                        }
-                        _ => String::new(),
-                    })
-                })
-            })
+            .and_then(|book| book.chapter(chapter).ok())
+            .and_then(|content| content.blocks.get(block_idx).map(ContentBlock::source_text))
             .unwrap_or_default()
     }
 
@@ -472,11 +473,11 @@ impl ReaderApp {
             {
                 let data = prefetch.lock().unwrap().take();
                 match data {
-                    Some(Ok(bytes)) => {
+                    Some(Ok(audio)) => {
                         if let Some(sink) = self.tts_audio_sink.take() {
                             sink.stop();
                         }
-                        if let Err(_e) = self.tts_play_bytes(&bytes) {
+                        if let Err(_e) = self.tts_play_audio(audio) {
                             *self.tts_status.lock().unwrap() = "tts.error_playback".to_string();
                             self.tts_playing = false;
                         }
@@ -576,7 +577,7 @@ impl ReaderApp {
                 return;
             }
             let t0 = std::time::Instant::now();
-            let result = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let result = (|| -> Result<SynthesizedAudio, Box<dyn std::error::Error>> {
                 let voices = msedge_tts::voice::get_voices_list()?;
                 let voice = voices.iter().find(|v| {
                     v.short_name.as_deref() == Some(voice_name.as_str())
@@ -604,7 +605,7 @@ impl ReaderApp {
                 if audio.audio_bytes.is_empty() {
                     return Err("Speech service returned no audio".into());
                 }
-                Ok(audio.audio_bytes)
+                Ok(audio)
             })();
 
             if stop_flag.load(Ordering::Relaxed)
@@ -614,17 +615,17 @@ impl ReaderApp {
             }
 
             match result {
-                Ok(bytes) => {
+                Ok(audio) => {
                     let elapsed = t0.elapsed();
                     crate::app::dbg_log(
                         &logs,
                         format!(
                             "[TTS] synthesized {} bytes in {:.1}s",
-                            bytes.len(),
+                            audio.audio_bytes.len(),
                             elapsed.as_secs_f64()
                         ),
                     );
-                    *audio_ready2.lock().unwrap() = Some(Ok(bytes));
+                    *audio_ready2.lock().unwrap() = Some(Ok(audio));
                 }
                 Err(e) => {
                     crate::app::dbg_log(&logs, format!("[TTS] ERROR synthesis: {}", e));
@@ -647,8 +648,8 @@ impl ReaderApp {
             if let Some(result) = data {
                 self.tts_pending_audio = None;
                 match result {
-                    Ok(bytes) => {
-                        if let Err(_e) = self.tts_play_bytes(&bytes) {
+                    Ok(audio) => {
+                        if let Err(_e) = self.tts_play_audio(audio) {
                             *self.tts_status.lock().unwrap() = "tts.error_playback".to_string();
                             self.tts_playing = false;
                         }
@@ -674,7 +675,19 @@ impl ReaderApp {
         }
     }
 
-    fn tts_play_bytes(&mut self, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    fn tts_play_audio(
+        &mut self,
+        audio: SynthesizedAudio,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = audio.audio_bytes;
+        // Streaming MP3 headers may lack duration. Edge offsets are in
+        // 100-nanosecond ticks; the final boundary also covers short clips.
+        let ticks = audio
+            .audio_metadata
+            .iter()
+            .map(|entry| entry.offset.saturating_add(entry.duration))
+            .max()
+            .unwrap_or_default();
         self.push_feedback_log(format!("[TTS] play_bytes: {} bytes", bytes.len()));
         if self.tts_output_handle.is_none() {
             let (stream, handle) = rodio::OutputStream::try_default()?;
@@ -686,8 +699,16 @@ impl ReaderApp {
             .as_ref()
             .ok_or("Audio output is unavailable")?;
         let sink = rodio::Sink::try_new(stream_handle)?;
-        let cursor = std::io::Cursor::new(bytes.to_vec());
+        let cursor = std::io::Cursor::new(bytes);
         let source = rodio::Decoder::new(cursor)?;
+        self.speech_duration = rodio::Source::total_duration(&source)
+            .filter(|duration| !duration.is_zero())
+            .or_else(|| {
+                (ticks > 0).then(|| std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+            });
+        if let Some(window) = &self.floating {
+            sink.set_volume(window.gain);
+        }
         sink.append(source);
         if self.tts_paused {
             sink.pause();
@@ -721,18 +742,29 @@ mod tests {
     }
 
     #[test]
-    fn skips_non_text_blocks() {
+    fn skips_non_text_and_empty_anchor_blocks_in_both_directions() {
+        let paragraph = |text: &str| ContentBlock::Paragraph {
+            native_style: Default::default(),
+            spans: vec![reader_core::epub::TextSpan {
+                text: text.to_owned(),
+                style: reader_core::epub::InlineStyle::Normal,
+                link_url: None,
+                correction: None,
+            }],
+            anchor_id: Some("target".into()),
+        };
         let blocks = [
             ContentBlock::BlankLine,
             ContentBlock::Separator,
-            ContentBlock::Paragraph {
-                native_style: Default::default(),
-                spans: Vec::new(),
-                anchor_id: None,
-            },
+            paragraph("上段"),
+            paragraph("　 "),
+            paragraph(""),
+            paragraph("下段"),
         ];
-        assert_eq!(next_readable_block(&blocks, 0), 2);
-        assert_eq!(next_readable_block(&blocks, 3), 3);
+        assert_eq!(next_readable_block(&blocks, 0), Some(2));
+        assert_eq!(next_readable_block(&blocks, 3), Some(5));
+        assert_eq!(blocks[..5].iter().rposition(super::is_readable), Some(2));
+        assert_eq!(next_readable_block(&blocks, 6), None);
     }
 
     #[test]

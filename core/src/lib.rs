@@ -8,6 +8,7 @@ pub mod csc;
 pub mod diagnostics;
 pub mod epub;
 pub mod export;
+pub mod floating;
 #[cfg(feature = "github-sync")]
 pub mod github_sync;
 pub mod i18n;

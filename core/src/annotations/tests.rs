@@ -433,3 +433,28 @@ fn legacy_colliding_highlight_ids_upgrade_deterministically_without_dropping_con
         a.annotation_state
     );
 }
+
+#[test]
+fn removing_chapter_bookmarks_is_idempotent_and_scoped() {
+    let (dir, id) = book();
+    let root = dir.path().to_str().unwrap();
+    let mut config = load_config(root, &id).unwrap().unwrap();
+    for (chapter, block) in [(1, 0), (1, 3), (2, 0)] {
+        config.bookmarks.push(Bookmark {
+            chapter,
+            block,
+            created_at: 1,
+        });
+    }
+    save_config(root, &mut config).unwrap();
+    let request = serde_json::json!({"action":"remove_chapter_bookmarks", "id":id, "chapter":1});
+    assert_eq!(command(root, &request).unwrap()["removed"], 2);
+    let after = load_config(root, &id).unwrap().unwrap();
+    assert_eq!(after.bookmarks.len(), 1);
+    assert_eq!(after.bookmarks[0].chapter, 2);
+    assert_eq!(command(root, &request).unwrap()["removed"], 0);
+    assert_eq!(
+        load_config(root, &id).unwrap().unwrap().annotation_state,
+        after.annotation_state
+    );
+}

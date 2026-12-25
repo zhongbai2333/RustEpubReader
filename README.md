@@ -26,6 +26,7 @@ iOS 的环境光读取使用私有 IOHID 接口，Debug 和 Release 构建均包
 - 支持连续滚动和分页阅读。桌面与 Android 提供多种翻页效果；iOS 提供系统卷曲、滑动、覆盖及无动画翻页，具体范围见 [iOS 说明](ios/README.md)。
 - 可调整字体、字号、行距、段距、页边距、纸张颜色及背景图片。三端可分别选择中英文字体，英文字体也可跟随中文字体。字体库支持按需下载，详见[字体说明](docs/FONTS.md)。应用界面和阅读外观可联动，也可分别设置。
 - 提供阅读统计、朗读和可选的中文纠错（CSC）功能。在线语音与模型下载需要网络连接，具体实现随平台而异。
+- 在阅读器中打开[悬浮阅读](docs/FLOATING_READER.md)，可手动翻页、自动翻页或跟随朗读。桌面透明置顶窗口和 Android 跨应用悬浮窗支持图文混排及双击放大。iOS / iPadOS 使用系统画中画，插图独占一页。iOS 后台朗读无需开启画中画。
 - 支持 TXT 转 EPUB，可识别一本书中混用的多种章节标题。识别结果可逐项取消、从原文补选，或结合正文摘录和自定义正则校正。当前 TXT 上限为 64 MiB，详见[三端功能对照](docs/PLATFORM_PARITY.md)。
 - 三端均可将书签、高亮和笔记导出为 Markdown，并提供书库备份导出、校验与合并恢复。备份不加密，也不包含账号凭据、配对密钥、下载字体和模型，详见[备份说明](docs/BACKUPS.md)。
 - 界面支持简体中文、English，并可跟随系统语言。
@@ -63,10 +64,10 @@ cargo build --locked --release -p rust_epub_reader
 
 ### Android
 
-需要 JDK 21、Android SDK 35、Build Tools 36.0.0、NDK 26.1.10909125、`cargo-ndk`，以及供原生脚本绑定生成使用的 LLVM / libclang。在 `android/local.properties` 中设置 `sdk.dir`，或通过环境变量配置 SDK 路径。
+需要 Python 3、JDK 21、Android SDK 35、Build Tools 36.0.0、NDK 26.1.10909125、`cargo-ndk`，以及供原生脚本绑定生成使用的 LLVM / libclang。在 `android/local.properties` 中设置 `sdk.dir`，或通过环境变量配置 SDK 路径。
 
 ```sh
-cargo install cargo-ndk --locked
+cargo install cargo-ndk --version '=4.1.2' --locked
 rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android
 cd android
 ./gradlew :app:assembleRelease
@@ -76,10 +77,11 @@ Gradle 会构建并打包三个 ABI 的 Rust 桥接库。未提供发布密钥�
 
 ### iOS / iPadOS
 
-需要 Apple Silicon Mac、完整 Xcode 26 或更新版本，以及 Rust iOS 目标。
+需要 Python 3、Apple Silicon Mac、完整 Xcode 26 或更新版本，以及 Rust iOS 目标。
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+python3 ios/scripts/prepare-onnxruntime.py
 open ios/RustEpubReader.xcodeproj
 ```
 
@@ -87,6 +89,7 @@ open ios/RustEpubReader.xcodeproj
 
 ## 开发与反馈
 
+- [文档索引](docs/README.md)涵盖各端功能、数据存储、构建和测试入口。
 - [贡献指南](CONTRIBUTING.md#简体中文)：开发环境、检查命令、Issue 与 PR 提交流程。
 - [提交 Issue](https://github.com/zhongbai2333/RustEpubReader/issues/new/choose)：请附客户端版本、系统与设备、复现步骤及必要日志。iOS 问题请注明真机或模拟器。
 - [构建与 CI](docs/BUILD_AND_CI.md)：各工作流、构建产物与本地检查。
@@ -97,16 +100,16 @@ open ios/RustEpubReader.xcodeproj
 
 ```text
 core/            EPUB 解析、书库、同步、分享、统计与本地化
-desktop/        egui / eframe 桌面客户端
+desktop/         egui / eframe 桌面客户端
 android-bridge/  Rust JNI 桥接
 android/         Kotlin / Jetpack Compose 客户端
-ios-bridge/     Rust JSON / C ABI 桥接
-ios/            SwiftUI / UIKit 客户端和原生检查
+ios-bridge/      Rust JSON / C ABI 桥接
+ios/             SwiftUI / UIKit 客户端和原生检查
 scripts/         跨平台开发检查
 vendor/          本地修订的第三方源码
-docs/           功能边界、构建与验证说明
+docs/            功能边界、构建与验证说明
 ```
 
 ## 许可证
 
-项目采用 [Apache License 2.0](LICENSE)。第三方源码和依赖保留各自许可证。
+项目采用 [Apache License 2.0](LICENSE)，署名信息见 [NOTICE](NOTICE)。第三方源码和依赖保留各自许可证。

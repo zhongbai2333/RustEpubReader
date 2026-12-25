@@ -91,7 +91,7 @@ impl ReaderApp {
                                     self.native_applied.clear();
                                     self.pages_dirty = true;
                                     self.pending_restore_block = Some(self.current_block);
-                                    self.page_curl.clear();
+                                    self.cancel_page_turn();
                                 }
                                 ui.small(self.i18n.t("settings.book_scripts_desc"));
                                 ui.add_space(12.);
@@ -163,7 +163,7 @@ impl ReaderApp {
                     self.pages_dirty = true;
                     self.pending_restore_block = Some(self.current_block);
                     self.embedded_fonts_registered = false;
-                    self.page_curl.clear();
+                    self.cancel_page_turn();
                     self.confirm_display_reset = false;
                 }
                 if ui.button(self.i18n.t("common.cancel")).clicked() {
@@ -306,7 +306,7 @@ impl ReaderApp {
         if previous != self.css_policy {
             self.pending_restore_block = Some(self.current_block);
             self.pages_dirty = true;
-            self.page_curl.clear();
+            self.cancel_page_turn();
         }
     }
 
@@ -344,6 +344,7 @@ impl ReaderApp {
                         .selectable_label(self.reader_page_animation == mode, label)
                         .clicked()
                     {
+                        self.cancel_page_turn();
                         self.reader_page_animation = mode.to_string();
                     }
                 }
@@ -651,7 +652,7 @@ impl ReaderApp {
         {
             self.pending_restore_block = Some(self.current_block);
             self.pages_dirty = true;
-            self.page_curl.clear();
+            self.cancel_page_turn();
         }
         ui.small(self.i18n.t("settings.force_single_column_desc"));
         ui.add_space(8.);

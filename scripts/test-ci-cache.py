@@ -39,14 +39,10 @@ class CacheSetupTests(unittest.TestCase):
         return subprocess.run(["bash", "-e", "-o", "pipefail"], input=script,
                               text=True, capture_output=True, env=self.env, timeout=20)
 
-    def policy_script(self):
-        script = shell_step(".github/actions/install-linux-dependencies/action.yml",
-                            "Resolve current package versions")
-        # Exercise the actual policy loop; APT update/install stay outside tests.
-        start = script.index('versions=""')
-        end = script.index("\ndone", start) + len("\ndone")
-        self.env["package_names"] = "libclang-dev"
-        return 'set -euo pipefail\n' + script[start:end] + '\nprintf "%s" "$versions"\n'
+    def resolve_versions(self):
+        script = ROOT / ".github/actions/install-linux-dependencies/resolve-versions.sh"
+        return subprocess.run(["bash", str(script)], input="libclang-dev\nlibssl-dev\n", text=True,
+                              capture_output=True, env=self.env, timeout=20)
 
     def install_policy_producer(self):
         producer = self.bin / "apt-cache"
@@ -68,19 +64,19 @@ class CacheSetupTests(unittest.TestCase):
 
     def test_policy_output_is_fully_consumed(self):
         self.install_policy_producer()
-        result = self.run_shell(self.policy_script())
+        result = self.resolve_versions()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "libclang-dev=1:21.1.6-71\n")
+        self.assertEqual(result.stdout, "libclang-dev=1:21.1.6-71\nlibssl-dev=1:21.1.6-71\n")
 
     def test_policy_errors_are_not_hidden(self):
         self.install_policy_producer()
         self.env["POLICY_ERROR"] = "100"
-        self.assertEqual(self.run_shell(self.policy_script()).returncode, 100)
+        self.assertEqual(self.resolve_versions().returncode, 100)
 
     def test_unavailable_candidate_is_rejected(self):
         self.install_policy_producer()
         self.env["CANDIDATE"] = "(none)"
-        result = self.run_shell(self.policy_script())
+        result = self.resolve_versions()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No install candidate", result.stderr)
 

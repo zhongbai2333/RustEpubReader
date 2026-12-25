@@ -26,6 +26,7 @@ Ambient-light reading on iOS currently uses private IOHID APIs in both Debug and
 - Read continuously or page by page. Desktop and Android offer multiple page-turn effects; iOS offers system page-curl, sliding, cover and no-animation page turns. See the [iOS notes](ios/README.md) for platform details.
 - Adjust fonts, text size, line/paragraph spacing, margins, paper colors, and background images. All clients have separate Chinese and Latin font selections; Latin text can also follow the Chinese font. The font library supports on-demand downloads; see [fonts](docs/FONTS.md). App and reading appearance can follow one another or be configured independently.
 - Reading statistics, text-to-speech, and optional Chinese text correction (CSC) are available. Network voices and model downloads need connectivity; implementations vary by platform.
+- [Floating reading](docs/FLOATING_READER.md) supports manual turns, timed turns and speech captions. The transparent desktop window and Android overlay show text and illustrations together. Double-click or double-tap an image to zoom in. On iOS and iPadOS, system picture in picture displays each illustration on its own page. Background speech works independently.
 - All three clients support TXT-to-EPUB conversion, including mixed heading formats within one book. All clients offer per-heading exclusion, source-text heading selection, excerpts and custom regex rules. TXT input is currently bounded at 64 MiB; see the [platform capability audit](docs/PLATFORM_PARITY.md).
 - All three clients export bookmarks, highlights and notes as Markdown, and support library backup export, verification and merge restore. Backups are unencrypted and exclude account credentials, pairing keys, downloaded fonts and models; see [backups](docs/BACKUPS.md).
 - The interface supports Simplified Chinese, English, and automatic system-language selection.
@@ -63,10 +64,10 @@ Run the resulting executable. Use `--profile release-fast` instead for a faster 
 
 ### Android
 
-Use JDK 21, Android SDK 35, Build Tools 36.0.0, NDK 26.1.10909125, cargo-ndk, and LLVM/libclang for native script binding generation. Set `sdk.dir` in `android/local.properties` or configure the SDK path through environment variables.
+Use Python 3, JDK 21, Android SDK 35, Build Tools 36.0.0, NDK 26.1.10909125, cargo-ndk, and LLVM/libclang for native script binding generation. Set `sdk.dir` in `android/local.properties` or configure the SDK path through environment variables.
 
 ```sh
-cargo install cargo-ndk --locked
+cargo install cargo-ndk --version '=4.1.2' --locked
 rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android
 cd android
 ./gradlew :app:assembleRelease
@@ -76,10 +77,11 @@ Gradle builds and packages the Rust bridge for three ABIs. Without release crede
 
 ### iOS / iPadOS
 
-Use an Apple Silicon Mac, full Xcode 26 or newer, and the Rust iOS targets.
+Use Python 3, an Apple Silicon Mac, full Xcode 26 or newer, and the Rust iOS targets.
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+python3 ios/scripts/prepare-onnxruntime.py
 open ios/RustEpubReader.xcodeproj
 ```
 
@@ -87,6 +89,7 @@ Choose the `ReaderPreview` scheme and a simulator, then click **Run**. Physical-
 
 ## Development and feedback
 
+- Browse the [documentation index](docs/README.md) for features, storage, builds and tests.
 - [Contributing](CONTRIBUTING.md#english): setup, checks, issues, and pull requests.
 - [Report an issue](https://github.com/zhongbai2333/RustEpubReader/issues/new/choose): include app/OS versions, device details, reproduction steps, and relevant logs. For iOS, distinguish a physical device from a simulator.
 - [Build and CI](docs/BUILD_AND_CI.md): workflows, artifacts, and local checks.
@@ -97,16 +100,16 @@ Keep tokens, signing keys, and private books out of issues, PRs, and test materi
 
 ```text
 core/            EPUB parsing, library, sync, sharing, statistics, localization
-desktop/        egui / eframe desktop client
+desktop/         egui / eframe desktop client
 android-bridge/  Rust JNI bridge
 android/         Kotlin / Jetpack Compose client
-ios-bridge/     Rust JSON / C ABI bridge
-ios/            SwiftUI / UIKit client and native checks
+ios-bridge/      Rust JSON / C ABI bridge
+ios/             SwiftUI / UIKit client and native checks
 scripts/         Cross-platform development checks
 vendor/          Locally patched third-party source
-docs/           Feature boundaries, builds, and verification
+docs/            Feature boundaries, builds, and verification
 ```
 
 ## License
 
-[Apache License 2.0](LICENSE). Third-party source and dependencies retain their respective licenses.
+[Apache License 2.0](LICENSE) · [Attribution notices](NOTICE). Third-party source and dependencies retain their respective licenses.

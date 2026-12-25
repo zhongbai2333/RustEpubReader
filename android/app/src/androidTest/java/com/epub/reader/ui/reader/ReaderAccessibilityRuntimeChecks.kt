@@ -59,12 +59,12 @@ internal object ReaderAccessibilityRuntimeChecks {
             val host=test.startActivitySync(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
             activity=host
             lateinit var vm:ReaderViewModel
-            test.runOnMainSync {vm=ViewModelProvider(host)[ReaderViewModel::class.java];vm.updateForceSingleColumn(true)}
+            test.runOnMainSync {vm=ViewModelProvider(host)[ReaderViewModel::class.java];vm.settings.updateLayout { copy(forceSingleColumn = true) }}
             await("Reader did not open") {vm.currentBook!=null && !vm.isLoading && vm.currentChapter==1}
-            test.runOnMainSync {vm.updateFontSize(24f);vm.updateLineSpacing(1.5f)}
+            test.runOnMainSync {vm.settings.updateLayout { copy(fontSize = 24f, lineSpacing = 1.5f) }}
             fun location()=ReaderLocation(vm.currentChapter,vm.currentBlock,vm.currentCharOffset)
             fun record(event:String) {
-                events.put(JSONObject().put("event",event).put("mode",vm.readerPageAnimation)
+                events.put(JSONObject().put("event",event).put("mode",vm.settings.layout.pageAnimation)
                     .put("location",location().toString()).put("page_label",vm.currentPageLabel)
                     .put("active_package",automation.rootInActiveWindow?.packageName?.toString()))
             }
@@ -82,7 +82,7 @@ internal object ReaderAccessibilityRuntimeChecks {
                 }
             }
             for(mode in listOf("Realistic","Slide","Cover","None")) {
-                test.runOnMainSync {vm.updateScrollMode(false);vm.updateReaderPageAnimation(mode);vm.goToPosition(1,0,0,remember=false)}
+                test.runOnMainSync {vm.settings.updateLayout { copy(scroll = false, pageAnimation = mode) };vm.goToPosition(1,0,0,remember=false)}
                 await("Reader reflow did not settle for $mode") {location()==ReaderLocation(1,0,0) && action(I18n.t("reader.next_page"))!=null}
                 Thread.sleep(350) // Let the production opening/reflow gate release; not timing data.
                 val origin=location()

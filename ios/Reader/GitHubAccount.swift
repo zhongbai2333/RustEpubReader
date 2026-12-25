@@ -152,8 +152,10 @@ import SwiftUI
                     let result = try await library.store.apply(epoch: prepared.epoch, openPath: library.openPath)
                     guard intent == generation else { return }
                     if phase == "progress" { uploadedProgressRevision=progressRevision }
-                    summary = result; library.offer = result.offer
-                    await library.reload(); library.annotationSyncRevision &+= 1; lastSync = Date()
+                    summary = result
+                    await library.receive(result, since: progressRevision)
+                    guard intent == generation, !Task.isCancelled else { return }
+                    library.annotationSyncRevision &+= 1; lastSync = Date()
                     UserDefaults.standard.set(lastSync, forKey: "github.lastSync.\(credential.owner.lowercased())")
                     if phase == "books" { nextAutoSync = Date().addingTimeInterval(Double(result.next_retry_after ?? 300)) }
                     if let failure = result.terminal_error { throw CoreFailure(message: failure) }

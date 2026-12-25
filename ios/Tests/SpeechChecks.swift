@@ -12,6 +12,17 @@ import CoreText
   precondition(units.allSatisfy { $0.end.charOffset - $0.anchor.charOffset == $0.text.unicodeScalars.count })
   precondition(units.filter { $0.sourceIndex == 0 }.flatMap { Array($0.text) } == Array(original))
   precondition(!units.contains { $0.anchor.chapter == 1 })
+  let paragraphs = SpeechText.units([.init(text: "标题", anchor: .init(chapter: 0, block: 0)),
+      .init(text: String(repeating: "文", count: 48) + original, anchor: .init(chapter: 0, block: 1))], from: .init(chapter: 0))
+  for four in [false, true] {
+    let screens = SpeechText.floatingPages(paragraphs, fourLines: four)
+    precondition(screens[0].end.block == 1 && screens[0].end.charOffset == (four ? 36 : 12))
+    precondition(screens[1].anchor == screens[0].end)
+    precondition(screens.map(\.text).joined().replacingOccurrences(of:"\n", with:"") == paragraphs.map(\.text).joined())
+    precondition(screens.last?.end == paragraphs.last?.end)
+  }
+  let wide = SpeechText.floatingPages(paragraphs, fourLines: true, wide: true)
+  precondition(wide[0].end.charOffset == 45 && wide[1].anchor == wide[0].end)
   let resumed = SpeechText.units(sources, from: .init(chapter: 0, block: 2, charOffset: 2), limit: 8)
   precondition(resumed.first?.anchor.charOffset == 2)
   precondition(resumed.first?.text.first == "e\u{301}")

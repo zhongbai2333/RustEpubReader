@@ -13,13 +13,15 @@ enum ModelRuntimeCheck {
                 let blocks = [(7,"😀 e\u{301} 我今夫很高兴。我们一起学习中文。"),
                               (8,"我的名子叫小明。我喜欢这个电恼。今天天汽很好。"),
                               (9,"少先队员因该为老人让坐。我们要保持环境整洁。")]
-                let suggestions = try await engine.check(blocks, threshold: 0.8)
+                let fragments = blocks.map { BookTextFragment(block: $0.0, offset: 3, text: $0.1) }
+                let suggestions = try await engine.check(fragments, threshold: 0.8)
                 report["inference_completed"] = true
                 report["suggestion_count"] = suggestions.count
                 report["scalar_offsets_valid"] = suggestions.allSatisfy { suggestion in
                     guard let text = blocks.first(where: { $0.0 == suggestion.block })?.1 else { return false }
                     let scalars = Array(text.unicodeScalars)
-                    return scalars.indices.contains(suggestion.offset) && String(scalars[suggestion.offset]) == suggestion.original
+                    let local = suggestion.offset - 3
+                    return scalars.indices.contains(local) && String(scalars[local]) == suggestion.original
                 }
                 report["inference_seconds"] = Date().timeIntervalSince(start) - (report["load_seconds"] as? Double ?? 0)
                 await engine.unload()

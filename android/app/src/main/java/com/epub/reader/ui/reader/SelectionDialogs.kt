@@ -14,15 +14,10 @@ import com.zhongbai233.epub.reader.i18n.I18n
 import com.zhongbai233.epub.reader.ui.theme.ReaderGeometry
 
 @Composable
-fun TranslateDialog(selectedText:String,translateApiUrl:String,translateApiKey:String,onDismiss:()->Unit,model:String="gpt-4o-mini",provider:String="auto"){
-    NativeServiceDialog(selectedText,translateApiUrl,translateApiKey,"translate",onDismiss,model,provider)
-}
-@Composable
-fun DictionaryDialog(selectedText:String,dictionaryApiUrl:String,dictionaryApiKey:String,onDismiss:()->Unit,model:String="gpt-4o-mini",provider:String="auto"){
-    NativeServiceDialog(selectedText,dictionaryApiUrl,dictionaryApiKey,"dictionary",onDismiss,model,provider)
-}
-@Composable
-private fun NativeServiceDialog(text:String,endpoint:String,key:String,kind:String,onDismiss:()->Unit,model:String,provider:String){
+internal fun NativeServiceDialog(
+    text: String, endpoint: String, key: String, kind: String, onDismiss: () -> Unit,
+    model: String, provider: String,
+) {
     val context=androidx.compose.ui.platform.LocalContext.current
     var result by remember(text,endpoint,kind){mutableStateOf<String?>(null)}
     var error by remember(text,endpoint,kind){mutableStateOf<String?>(null)}

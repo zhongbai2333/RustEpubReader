@@ -557,7 +557,7 @@ class SelectionTests(unittest.TestCase):
             case=plistlib.loads(path.read_bytes())['ReaderUITests']
             import base64
             self.assertEqual(base64.b64decode(case['EnvironmentVariables']['READER_SELECTION_EPUB_BASE64']),(runtime.ROOT/'core/tests/fixtures/native-typography.epub').read_bytes())
-            self.assertEqual(base64.b64decode(case['EnvironmentVariables']['READER_NAVIGATION_EPUB_BASE64']),(runtime.ROOT/'ios/Tests/fixtures/native-reading-modes.epub').read_bytes())
+            self.assertEqual(base64.b64decode(case['EnvironmentVariables']['READER_NAVIGATION_EPUB_BASE64']),(runtime.ROOT/'core/tests/fixtures/native-reading-modes.epub').read_bytes())
             self.assertEqual(case['EnvironmentVariables']['READER_UI_TARGET_BUNDLE'],'local.reader.columns')
             self.assertEqual(case['EnvironmentVariables']['READER_SELECTION_IGNORE_FOCUS_PROBES'],'0')
             self.assertNotIn('UITargetAppPath',case)

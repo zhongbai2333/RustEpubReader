@@ -1,6 +1,7 @@
 //! Latest actual reading edit wins. Applying a remote edit never creates a new edit.
 use crate::{
     cloud_sync::{DeviceSnapshot, SyncJournal},
+    library::{Library, ReaderLocation},
     sharing::ProgressEntry,
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,13 @@ pub struct VersionedProgress {
     pub version: ProgressVersion,
 }
 impl DeviceSnapshot {
+    pub fn versioned_progress(&self, hash: &str) -> Option<VersionedProgress> {
+        Some(VersionedProgress {
+            progress: self.progress.get(hash)?.clone(),
+            version: self.progress_version(hash),
+        })
+    }
+
     pub fn progress_version(&self, hash: &str) -> ProgressVersion {
         self.progress_versions
             .get(hash)
@@ -72,8 +80,39 @@ pub fn latest_records(
     result
 }
 pub fn same_position(a: &ProgressEntry, b: &ProgressEntry) -> bool {
-    (a.chapter, a.block, a.char_offset) == (b.chapter, b.block, b.char_offset)
+    a.location() == b.location()
 }
+impl ProgressEntry {
+    /// Native notifications always carry the local book identity and explicit
+    /// coordinates. The network format deliberately omits zero-valued offsets.
+    pub fn viewport_notice(&self, path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "path": path, "book_hash": self.book_hash, "title": self.title,
+            "chapter": self.chapter, "block": self.block, "char_offset": self.char_offset,
+            "chapter_title": self.chapter_title, "timestamp": self.timestamp,
+        })
+    }
+
+    /// Opening an untouched book must not turn it into a new reading edit.
+    pub(crate) fn from_library_entry(entry: &crate::library::BookEntry, hash: String) -> Self {
+        Self {
+            book_hash: hash,
+            title: entry.title.clone(),
+            chapter: entry.last_chapter,
+            block: entry.last_block,
+            char_offset: entry.last_char_offset,
+            chapter_title: entry.last_chapter_title.clone(),
+            timestamp: if (entry.last_chapter, entry.last_block, entry.last_char_offset)
+                == (0, 0, 0)
+            {
+                0
+            } else {
+                entry.last_opened
+            },
+        }
+    }
+}
+
 impl SyncJournal {
     /// Install the winning record with its original author/time, including into our
     /// own snapshot. Re-uploading it is idempotent and cannot bounce it back newer.
@@ -94,7 +133,7 @@ impl SyncJournal {
             self.seen.insert(hash.clone());
         }
     }
-    /// iOS saves are queued off the UI thread. Use the event's capture time,
+    /// Mobile saves are queued off the UI thread. Use the event's capture time,
     /// and reject an old queued edit after a newer remote revision was accepted.
     pub fn record_at(&mut self, progress: ProgressEntry, edited_ms: u64) -> bool {
         let hash = &progress.book_hash;
@@ -138,21 +177,7 @@ impl SyncJournal {
         let Some(hash) = config.file_hash.clone() else {
             return;
         };
-        let mut progress = ProgressEntry {
-            book_hash: hash.clone(),
-            title: entry.title.clone(),
-            chapter: entry.last_chapter,
-            block: entry.last_block,
-            char_offset: entry.last_char_offset,
-            chapter_title: entry.last_chapter_title.clone(),
-            timestamp: if (entry.last_chapter, entry.last_block, entry.last_char_offset)
-                == (0, 0, 0)
-            {
-                0
-            } else {
-                entry.last_opened
-            },
-        };
+        let mut progress = ProgressEntry::from_library_entry(entry, hash);
         if let Some(mut version) = config.reading_version() {
             if version.device.is_empty() {
                 version.device = self.own.device_id.clone();
@@ -172,25 +197,101 @@ impl SyncJournal {
             .or_insert(progress);
     }
 }
-pub fn validate_position(book: &crate::epub::EpubBook, progress: &ProgressEntry) -> bool {
-    let Ok(chapter) = book.chapter(progress.chapter) else {
-        return false;
-    };
-    if chapter.blocks.is_empty() {
-        return progress.block == 0 && progress.char_offset == 0;
-    }
-    let Some(block) = chapter.blocks.get(progress.block) else {
-        return false;
-    };
-    let chars = match block {
-        crate::epub::ContentBlock::Heading { spans, .. }
-        | crate::epub::ContentBlock::Paragraph { spans, .. } => {
-            spans.iter().map(|s| s.text.chars().count()).sum()
+impl ReaderLocation {
+    pub fn validate(self, book: &crate::epub::EpubBook) -> Result<(), String> {
+        let chapter = book.chapter(self.chapter)?;
+        if chapter.blocks.is_empty() && self.block == 0 && self.char_offset == 0 {
+            return Ok(());
         }
-        _ => 0,
-    };
-    progress.char_offset <= chars
+        let content = chapter
+            .blocks
+            .get(self.block)
+            .ok_or("Reading block is out of range")?;
+        if self.char_offset > content.scalar_len() {
+            return Err("Reading character offset is out of range".into());
+        }
+        Ok(())
+    }
 }
+
+pub fn validate_position(book: &crate::epub::EpubBook, progress: &ProgressEntry) -> bool {
+    progress.location().validate(book).is_ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IncomingPosition {
+    Invalid,
+    Superseded,
+    Unchanged,
+    Moved,
+}
+
+/// Commit a mobile reader edit while the caller holds its session lock. A queued
+/// event keeps its capture clock. Legacy synchronous callers have no captured time.
+pub fn commit_local(
+    root: &str,
+    device: &str,
+    path: &str,
+    location: ReaderLocation,
+    chapter_title: Option<String>,
+    edited_at: Option<u64>,
+) -> Result<Option<VersionedProgress>, String> {
+    let _access = crate::library::access::lock(root)?;
+    // The open book already passed migration. Avoid statting every managed
+    // EPUB on every scroll checkpoint, retaining normal backup recovery.
+    let mut library = Library::read_snapshot(root).or_else(|_| Library::load_from(root))?;
+    let Some(entry) = library.books.iter().find(|e| e.path == path) else {
+        return Ok(None);
+    };
+    if entry.location() == location {
+        if chapter_title.is_some() && entry.last_chapter_title != chapter_title {
+            library.apply_position(
+                root,
+                path,
+                location.chapter,
+                chapter_title,
+                location.block,
+                location.char_offset,
+            )?;
+        }
+        return Ok(None);
+    }
+    let mut journal = SyncJournal::load_saved(root, device);
+    journal.seed_entry(root, entry);
+    let hash = Library::load_book_config(root, &entry.id)?
+        .and_then(|cfg| cfg.file_hash)
+        .map(Ok)
+        .unwrap_or_else(|| crate::file_hash(path))?;
+    let progress = ProgressEntry {
+        book_hash: hash.clone(),
+        title: entry.title.clone(),
+        chapter: location.chapter,
+        block: location.block,
+        char_offset: location.char_offset,
+        chapter_title,
+        timestamp: edited_at.unwrap_or_else(crate::now_millis) / 1000,
+    };
+    let accepted = match edited_at {
+        Some(ms) => journal.record_at(progress, ms),
+        None => journal.record(progress),
+    };
+    if !accepted {
+        return Ok(None);
+    }
+    let record = journal
+        .own
+        .versioned_progress(&hash)
+        .ok_or("Missing local reading revision")?;
+    if !library.apply_versioned_position(root, path, &record)? {
+        return Ok(None);
+    }
+    if let Some(saved) = library.books.iter().find(|e| e.path == path) {
+        journal.capture_opened(hash, saved.last_opened);
+    }
+    journal.save(root)?;
+    Ok(Some(record))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

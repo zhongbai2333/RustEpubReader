@@ -30,6 +30,7 @@
 
 ## 验证方式
 
+- [ ] 已检查 `git status --short` 和 `git diff --cached --check`，确认所需新增文件已纳入且没有本地数据
 - [ ] 已运行 `cargo fmt --all -- --check`
 - [ ] 已运行 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
 - [ ] 已运行 `cargo test --locked --workspace --all-features`

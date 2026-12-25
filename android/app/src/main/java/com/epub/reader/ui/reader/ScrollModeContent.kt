@@ -1,5 +1,6 @@
 package com.zhongbai233.epub.reader.ui.reader
 
+import com.zhongbai233.epub.reader.csc.CscBlockCorrection
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.layout.positionInRoot
 import kotlinx.coroutines.flow.collectLatest

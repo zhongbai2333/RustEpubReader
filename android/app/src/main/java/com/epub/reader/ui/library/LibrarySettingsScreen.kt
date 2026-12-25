@@ -77,12 +77,12 @@ fun LibrarySettingsScreen(vm: ReaderViewModel, onDismiss: () -> Unit) {
                                 LibrarySettingsRow("about.title", Icons.Default.Info) { page = LibrarySettingsPage.About }
                             }
                             LibrarySettingsPage.Appearance -> Box(Modifier.padding(16.dp)) {
-                                AppearanceLinkageSettings(vm.appearanceLinkage, vm.systemAppearanceDark,
-                                    vm.ambientAppearanceDark, vm.ambientSensorAvailable, vm::updateAppearanceLinkage, showTitle = false)
+                                AppearanceLinkageSettings(vm.settings.appearanceLinkage, vm.settings.systemAppearanceDark,
+                                    vm.settings.ambientAppearanceDark, vm.settings.ambientSensorAvailable, vm.settings::updateAppearanceLinkage, showTitle = false)
                             }
                             LibrarySettingsPage.Language -> Column(Modifier.selectableGroup()) {
                                 I18n.availableLanguages.forEach { (code, label) ->
-                                    LibraryChoiceRow(label, vm.readerLanguage == code) { vm.updateLanguage(code) }
+                                    LibraryChoiceRow(label, vm.settings.readerLanguage == code) { vm.settings.updateLanguage(code) }
                                 }
                             }
                             LibrarySettingsPage.About -> Unit

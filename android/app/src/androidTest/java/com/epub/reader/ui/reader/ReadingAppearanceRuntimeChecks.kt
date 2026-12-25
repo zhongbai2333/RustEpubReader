@@ -54,16 +54,16 @@ object ReadingAppearanceRuntimeChecks {
             test.context.assets.open("original-layout.epub").use { input -> fixture.outputStream().use { input.copyTo(it) } }
             test.runOnMainSync {
                 vm = ViewModelProvider(activity)[ReaderViewModel::class.java]
-                vm.updateLanguage("zh_cn"); vm.updateReadingAppearance(ReadingAppearance()); vm.updateAppearanceLinkage(AppearanceLinkage(readingLinked=false,readingMode=ReadingDisplayMode.light)); vm.openFromPath(fixture.path)
+                vm.settings.updateLanguage("zh_cn"); vm.settings.updateReadingAppearance(ReadingAppearance()); vm.settings.updateAppearanceLinkage(AppearanceLinkage(readingLinked=false,readingMode=ReadingDisplayMode.light)); vm.openFromPath(fixture.path)
             }
             await("Book did not open") { vm.currentBook != null && !vm.isLoading }
             test.waitForIdleSync(); Thread.sleep(800)
             val anchor = vm.currentChapter to vm.currentBlock
-            val size = vm.fontSize
-            test.runOnMainSync { vm.updateReadingAppearance(vm.readingAppearance.copy(selected = "gray")); vm.updateAppearanceLinkage(vm.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.dark)) }
+            val size = vm.settings.layout.fontSize
+            test.runOnMainSync { vm.settings.updateReadingAppearance(vm.settings.readingAppearance.copy(selected = "gray")); vm.settings.updateAppearanceLinkage(vm.settings.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.dark)) }
             test.waitForIdleSync(); Thread.sleep(500); screenshot("reader-dark")
-            check(vm.currentChapter to vm.currentBlock == anchor && vm.fontSize == size)
-            test.runOnMainSync { vm.updateAppearanceLinkage(vm.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.light)) }
+            check(vm.currentChapter to vm.currentBlock == anchor && vm.settings.layout.fontSize == size)
+            test.runOnMainSync { vm.settings.updateAppearanceLinkage(vm.settings.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.light)) }
             test.waitForIdleSync(); Thread.sleep(500)
             // A reader starts with its chrome hidden; tap an empty part of the page.
             val metrics = context.resources.displayMetrics
@@ -88,33 +88,44 @@ object ReadingAppearanceRuntimeChecks {
             screenshot("editor-light-image")
             click(I18n.t("appearance.copy_dark")); click(I18n.t("appearance.edit_dark")); screenshot("editor-dark-image")
             click(I18n.t("common.remove_image"))
-            click(I18n.t("common.cancel")); check(vm.readingAppearance.custom == null)
+            click(I18n.t("common.cancel")); check(vm.settings.readingAppearance.custom == null)
             check(File(context.filesDir,"reader-appearance").listFiles().orEmpty().map { it.name }.toSet() == baselineImages) { "Cancelled draft left orphan images" }
             click(I18n.t("appearance.adjust")); click(I18n.t("common.select_from_files"))
             await("Second background import did not finish") { tree().any { it.text?.toString() == I18n.t("appearance.strength") } }
             click(I18n.t("appearance.copy_dark")); click(I18n.t("common.save"))
             test.removeMonitor(picker)
-            check(vm.readingAppearance.selected == "gray" && vm.readingAppearance.overrides["gray"] != null && vm.readingAppearance.custom == null)
+            check(vm.settings.readingAppearance.selected == "gray" && vm.settings.readingAppearance.overrides["gray"] != null && vm.settings.readingAppearance.custom == null)
             val persisted = context.getSharedPreferences("reader_settings",0).getString(ReadingAppearance.storageKey,null)
-            check(ReadingAppearance.decode(persisted) == vm.readingAppearance)
-            val savedImage = File(android.net.Uri.parse(vm.readingAppearance.style.light.image).path!!)
-            check(savedImage.exists() && vm.readingAppearance.style.light.image == vm.readingAppearance.style.dark.image)
+            check(ReadingAppearance.decode(persisted) == vm.settings.readingAppearance)
+            val savedImage = File(android.net.Uri.parse(vm.settings.readingAppearance.style.light.image).path!!)
+            check(savedImage.exists() && vm.settings.readingAppearance.style.light.image == vm.settings.readingAppearance.style.dark.image)
             click(I18n.t("appearance.adjust")); click(I18n.t("common.remove_image")); click(I18n.t("common.cancel"))
-            check(savedImage.exists() && vm.readingAppearance.encoded() == persisted) { "Cancel removed a saved background" }
-            check(vm.fontSize == size && vm.currentChapter to vm.currentBlock == anchor)
+            check(savedImage.exists() && vm.settings.readingAppearance.encoded() == persisted) { "Cancel removed a saved background" }
+            check(vm.settings.layout.fontSize == size && vm.currentChapter to vm.currentBlock == anchor)
             screenshot("settings-saved")
             report.put("passed",true).put("production_activity",true).put("cancel_discards",true).put("save_persisted",true).put("mode_preserves_anchor_and_font",true).put("document_picker_import",true).put("cancel_cleans_new_images",true).put("cancel_preserves_saved_image",true).put("paired_image_saved",true)
-            if(checkAmbient) {
+            if (!checkAmbient) {
+                test.runOnMainSync { vm.settings.updateLayout { copy(latinFontFamily = "Serif") } }
+                click(I18n.t("settings.more"))
+                click(I18n.t("settings.reset_display"))
+                click(I18n.t("settings.reset_confirm"))
+                await("Display reset left an old background or Latin font") {
+                    vm.settings.layout.latinFontFamily.isEmpty() && vm.settings.readingAppearance == ReadingAppearance()
+                }
+                check(savedImage.exists()) { "Reset removed the saved background file" }
+                check(vm.currentChapter to vm.currentBlock == anchor)
+                report.put("display_reset_keeps_file_and_position", true)
+            } else {
                 repeat(3) { tree().filter { it.isScrollable }.maxByOrNull { node -> android.graphics.Rect().also { node.getBoundsInScreen(it) }.height() }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD); Thread.sleep(100) }
-                test.runOnMainSync { vm.updateAppearanceLinkage(vm.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.automatic,readingSource=AutomaticAppearanceSource.ambient)) }
+                test.runOnMainSync { vm.settings.updateAppearanceLinkage(vm.settings.appearanceLinkage.copy(readingLinked=false,readingMode=ReadingDisplayMode.automatic,readingSource=AutomaticAppearanceSource.ambient)) }
                 ambientStage.writeText("dark")
                 val darkStart = android.os.SystemClock.elapsedRealtime()
-                await("Ambient dark transition did not arrive") { vm.readingDark }
+                await("Ambient dark transition did not arrive") { vm.settings.readingDark }
                 val darkWait = android.os.SystemClock.elapsedRealtime() - darkStart
                 screenshot("settings-auto-dark")
                 ambientStage.writeText("light")
                 val lightStart = android.os.SystemClock.elapsedRealtime()
-                await("Ambient light transition did not arrive") { !vm.readingDark }
+                await("Ambient light transition did not arrive") { !vm.settings.readingDark }
                 val lightWait = android.os.SystemClock.elapsedRealtime() - lightStart
                 screenshot("settings-auto-light")
                 report.put("ambient_native_transitions",true).put("dark_wait_ms",darkWait).put("light_wait_ms",lightWait)

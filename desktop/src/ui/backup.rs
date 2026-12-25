@@ -124,7 +124,7 @@ impl ReaderApp {
             self.backup.error = Some(error);
             return;
         }
-        if let Err(error) = self.flush_reading_position_for_backup() {
+        if let Err(error) = self.flush_reading_position() {
             self.backup.error = Some(error);
             return;
         }
@@ -202,7 +202,8 @@ impl ReaderApp {
                         self.book_config = None;
                         self.book_path = None;
                         self.current_book_hash = None;
-                        self.position_save_due = None;
+                        self.pending_position = None;
+                        self.last_synced = None;
                         self.cloud_invalidate_journal();
                         self.reader_navigation = Default::default();
                         match reader_core::library::Library::load_from(&self.data_dir) {
@@ -520,7 +521,7 @@ mod tests {
             .add_or_update_from_bytes(
                 directory,
                 "Cached".into(),
-                include_bytes!("../../../ios/Tests/fixtures/native-reading-modes.epub"),
+                include_bytes!("../../../core/tests/fixtures/native-reading-modes.epub"),
                 0,
                 None,
             )
@@ -534,7 +535,7 @@ mod tests {
         app.current_book_hash = Some("old cached hash".into());
         app.book_config =
             reader_core::library::Library::load_book_config(directory, &entry.id).unwrap();
-        app.position_save_due = Some(std::time::Instant::now());
+        app.schedule_position_save_at(1, 2, 3);
         let (tx, rx) = mpsc::channel();
         app.backup.pending = Some(rx);
         tx.send(Ok(Some(Completed {
@@ -553,7 +554,7 @@ mod tests {
         .unwrap();
         app.poll_backup(&egui::Context::default());
         assert!(app.book.is_none() && app.book_path.is_none() && app.book_config.is_none());
-        assert!(app.current_book_hash.is_none() && app.position_save_due.is_none());
+        assert!(app.current_book_hash.is_none() && app.pending_position.is_none());
         assert_eq!(app.library.books.len(), 1);
         assert!(app.backup.error.is_none());
     }

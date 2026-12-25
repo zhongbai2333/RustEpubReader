@@ -25,34 +25,40 @@ enum ReaderBookSearch {
         guard !query.isEmpty, limit > 0 else { return .init() }
         var result = ReaderSearchResults()
         for chapterIndex in book.chapters.indices {
-            let chapter: BookChapter
-            do {chapter=try book.chapter(at:chapterIndex)}
-            catch {result.failure=error.localizedDescription;return result}
             if Task.isCancelled { return .init() }
-            var groups: [Int: [(offset: Int, text: String)]] = [:]
-            for (index, block) in chapter.blocks.enumerated() where block.type == "Paragraph" || block.type == "Heading" {
-                groups[block.core_block ?? index, default: []].append((block.core_char_offset ?? 0, (block.spans ?? []).map(\.text).joined()))
+            let chapter: BookChapter
+            do {
+                chapter = try book.chapter(at: chapterIndex)
+            } catch {
+                result.failure = error.localizedDescription
+                return result
             }
-            for block in groups.keys.sorted() {
+            let groups = Dictionary(grouping: chapter.textFragments, by: \.block)
+            for (block, fragments) in groups.sorted(by: { $0.key < $1.key }) {
                 if Task.isCancelled { return .init() }
-                var scalars: [Unicode.Scalar] = [], coordinates: [Int] = []
-                for fragment in groups[block]!.sorted(by: { $0.offset < $1.offset }) {
-                    for (index, scalar) in fragment.text.unicodeScalars.enumerated() {
-                        scalars.append(scalar); coordinates.append(fragment.offset + index)
-                    }
+                var scalars: [Unicode.Scalar] = []
+                var origins: [(start: Int, offset: Int)] = []
+                for fragment in fragments.sorted(by: { $0.offset < $1.offset }) where !fragment.text.isEmpty {
+                    origins.append((scalars.count, fragment.offset))
+                    scalars.append(contentsOf: fragment.text.unicodeScalars)
                 }
                 let text = String(String.UnicodeScalarView(scalars))
                 var start = text.startIndex
+                var consumed = 0
+                var origin = 0
                 while start < text.endIndex, let range = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex) {
                     if Task.isCancelled { return .init() }
                     if result.hits.count == limit { result.hasMore = true; return result }
-                    let begin = text.unicodeScalars.distance(from: text.unicodeScalars.startIndex, to: range.lowerBound)
-                    let end = text.unicodeScalars.distance(from: text.unicodeScalars.startIndex, to: range.upperBound)
+                    let begin = consumed + text.unicodeScalars.distance(from: start, to: range.lowerBound)
+                    let end = begin + text.unicodeScalars.distance(from: range.lowerBound, to: range.upperBound)
+                    while origin + 1 < origins.count && origins[origin + 1].start <= begin { origin += 1 }
+                    let offset = origins[origin].offset + (begin - origins[origin].start)
+                    consumed = end
                     let lo = max(0, begin - 24), hi = min(scalars.count, end + 24)
                     let before = (lo > 0 ? "…" : "") + String(String.UnicodeScalarView(scalars[lo..<begin]))
                     let match = String(String.UnicodeScalarView(scalars[begin..<end]))
                     let after = String(String.UnicodeScalarView(scalars[end..<hi])) + (hi < scalars.count ? "…" : "")
-                    result.hits.append(.init(chapter: chapterIndex, block: block, offset: coordinates[begin], title: chapter.title, before: before, match: match, after: after))
+                    result.hits.append(.init(chapter: chapterIndex, block: block, offset: offset, title: chapter.title, before: before, match: match, after: after))
                     start = range.upperBound
                 }
             }

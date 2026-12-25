@@ -24,8 +24,6 @@ pub struct CscEngineFfi {
 }
 
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
-#[allow(dead_code)]
-type FnEngineVersion = unsafe extern "C" fn() -> *const c_char;
 type FnEngineNew = unsafe extern "C" fn() -> *mut CscEngineFfi;
 type FnEngineFree = unsafe extern "C" fn(*mut CscEngineFfi);
 type FnEngineLoad = unsafe extern "C" fn(

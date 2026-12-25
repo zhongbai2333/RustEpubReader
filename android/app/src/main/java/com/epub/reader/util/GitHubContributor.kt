@@ -1,7 +1,7 @@
 package com.zhongbai233.epub.reader.util
 
 import com.zhongbai233.epub.reader.i18n.I18n
-import android.util.Base64
+import com.zhongbai233.epub.reader.RustBridge
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,9 +20,6 @@ import java.net.URL
 object GitHubContributor {
     private const val TAG = "GitHubContributor"
     private const val CLIENT_ID = "Ov23liG7iXNfGOTAXXxx"
-    private const val MODEL_REPO_OWNER = "zhongbai2333"
-    private const val MODEL_REPO_NAME = "RustEpubReader-Model"
-    private const val SUBMISSION_DIR = "datasets/submissions"
 
     // ── Device Flow OAuth ──
 
@@ -155,92 +152,19 @@ object GitHubContributor {
         data class Error(val message: String) : ContributeResult()
     }
 
-    /**
-     * Submit JSONL data to the model repo by:
-     * 1. Fork the repo (no-op if already forked)
-     * 2. Create file on the fork
-     * 3. Open PR to upstream
-     */
-    suspend fun submitContribution(token:String,username:String,jsonl:String):ContributeResult=withContext(Dispatchers.IO){
-        try{
-            val samples=JSONArray();jsonl.lineSequence().filter{it.isNotBlank()}.forEach{samples.put(JSONObject(it))}
-            val request=JSONObject().put("op","csc_submit").put("token",token).put("samples",samples)
-            val envelope=JSONObject(com.zhongbai233.epub.reader.RustBridge.readingTools(request.toString())?:error("No contribution response"))
-            check(envelope.optBoolean("ok")){envelope.optString("error")};ContributeResult.Success(envelope.getString("result"))
-        }catch(e:CancellationException){throw e}catch(e:Exception){ContributeResult.Error(e.message?:I18n.t("common.error_unknown"))}
-    }
-
-    private fun tryUpdateExistingFile(
-        auth: String,
-        ua: String,
-        username: String,
-        filePath: String,
-        contentB64: String,
-        branch: String
-    ): Boolean {
-        return try {
-            val getConn = URL("https://api.github.com/repos/$username/$MODEL_REPO_NAME/contents/$filePath?ref=$branch")
-                .openConnection() as HttpURLConnection
-            getConn.setRequestProperty("Authorization", auth)
-            getConn.setRequestProperty("User-Agent", ua)
-            getConn.setRequestProperty("Accept", "application/vnd.github+json")
-
-            if (getConn.responseCode != 200) {
-                getConn.disconnect()
-                return false
-            }
-
-            val json = JSONObject(getConn.inputStream.bufferedReader().use { it.readText() })
-            getConn.disconnect()
-            val sha = json.optString("sha").takeIf { it.isNotBlank() } ?: return false
-
-            val updateBody = JSONObject().apply {
-                put("message", "Update correction data from $username")
-                put("content", contentB64)
-                put("sha", sha)
-                put("branch", branch)
-            }
-
-            val putConn = URL("https://api.github.com/repos/$username/$MODEL_REPO_NAME/contents/$filePath")
-                .openConnection() as HttpURLConnection
-            putConn.requestMethod = "PUT"
-            putConn.setRequestProperty("Authorization", auth)
-            putConn.setRequestProperty("User-Agent", ua)
-            putConn.setRequestProperty("Accept", "application/vnd.github+json")
-            putConn.setRequestProperty("Content-Type", "application/json")
-            putConn.doOutput = true
-            OutputStreamWriter(putConn.outputStream).use { it.write(updateBody.toString()) }
-
-            val ok = putConn.responseCode in listOf(200, 201)
-            putConn.disconnect()
-            ok
-        } catch (cancelled: CancellationException) { throw cancelled } catch (e: Exception) {
-            Log.e(TAG, "tryUpdateExistingFile failed", e)
-            false
-        }
-    }
-
-    private fun findExistingPr(auth: String, ua: String, username: String, branch: String): String? {
-        return try {
-            val conn = URL("https://api.github.com/repos/$MODEL_REPO_OWNER/$MODEL_REPO_NAME/pulls?head=$username:$branch&state=open")
-                .openConnection() as HttpURLConnection
-            conn.setRequestProperty("Authorization", auth)
-            conn.setRequestProperty("User-Agent", ua)
-            conn.setRequestProperty("Accept", "application/vnd.github+json")
-
-            if (conn.responseCode != 200) {
-                conn.disconnect()
-                return null
-            }
-
-            val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
-            conn.disconnect()
-            if (arr.length() > 0) {
-                arr.getJSONObject(0).optString("html_url").takeIf { it.isNotBlank() }
-            } else null
-        } catch (cancelled: CancellationException) { throw cancelled } catch (e: Exception) {
-            Log.e(TAG, "findExistingPr failed", e)
-            null
+    /** The shared core authenticates the account and handles the entire submission. */
+    suspend fun submitContribution(token: String, jsonl: String): ContributeResult = withContext(Dispatchers.IO) {
+        try {
+            val samples = JSONArray()
+            jsonl.lineSequence().filter { it.isNotBlank() }.forEach { samples.put(JSONObject(it)) }
+            val request = JSONObject().put("op", "csc_submit").put("token", token).put("samples", samples)
+            val envelope = JSONObject(checkNotNull(RustBridge.readingTools(request.toString())))
+            check(envelope.optBoolean("ok")) { envelope.optString("error") }
+            ContributeResult.Success(envelope.getString("result"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ContributeResult.Error(failure.message ?: I18n.t("common.error_unknown"))
         }
     }
 }

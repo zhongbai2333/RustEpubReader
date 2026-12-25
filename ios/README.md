@@ -1,8 +1,8 @@
 # iOS reader
 
 Native SwiftUI/UIKit shell connected to the same `reader_core` used by desktop
-and Android. The old synthetic library and prototype-only position storage have
-been replaced by owned EPUB files and the core's library/configuration/journal.
+and Android. The app stores imported EPUBs in its managed library and shares
+the core catalog, per-book configuration and sync journal.
 The development bundle remains `com.zhongbai233.epub.reader.ios.preview` so this
 work does not replace another installed reader.
 
@@ -11,23 +11,23 @@ work does not replace another installed reader.
 Requires full Xcode 26 or newer, a matching simulator runtime, Cargo/Rust and either installed
 Apple iOS target standard libraries or matching `rust-src`. Current project
 architectures are **arm64 iPhone/iPad and Apple Silicon simulator**; an Intel
-simulator / XCFramework distribution is not packaged. Minimum deployment is iOS17.
+simulator / XCFramework distribution is not packaged. Minimum deployment is iOS 17.
 The Xcode build phase compiles `ios-bridge` and links the Rust static library.
-With this machine's Homebrew Rust (matching sources, host-only prebuilt std),
+When Homebrew Rust provides matching sources but only host standard libraries,
 `build-rust.sh` uses local `build-std` via `RUSTC_BOOTSTRAP=1`. It does not replace
 the global toolchain. A rustup toolchain with the target installed uses normal
 Cargo instead. Debug uses dev profile; Release uses release profile.
 
 ```sh
 python3 ios/scripts/prepare-onnxruntime.py
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
+xcodebuild \
   -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
   -configuration Debug -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath target/ios-preview build
 
-cargo test -p reader_ios
-cargo test -p reader_core --features github-sync
+cargo test --locked -p reader_ios
+cargo test --locked -p reader_core --features github-sync
 ios/scripts/check-layout.sh
 ios/scripts/check-oauth.sh
 ios/scripts/check-appearance.sh
@@ -75,12 +75,8 @@ No signing secrets are required for these checks or unsigned IPA packaging.
 The IPA requires signing the app and all embedded frameworks with the user's
 own identity and matching provisioning profile before installation; see
 [unsigned IPA installation](UNSIGNED_IPA.md). The workflow checks package
-structure and integrity, not successful installation on a physical device. The isolated
-`ReaderUITests` XCTest target exercises simulator UI interactions; publisher
-signing/provisioning, TestFlight and App Store upload remain unconfigured. See
-[local mobile checks](../docs/MOBILE_RUNTIME_CI.md) for invocation and evidence.
-See [build/CI notes](../docs/BUILD_AND_CI.md) and the
-[Windows handoff checklist](../docs/WINDOWS_TESTING.md).
+structure and integrity. Physical-device installation requires separate testing.
+See [build and CI](../docs/BUILD_AND_CI.md) for package names and output paths.
 
 ## EPUB / TXT import and reading position
 
@@ -176,6 +172,9 @@ See [build/CI notes](../docs/BUILD_AND_CI.md) and the
   authentication. Listener startup, active sockets and
   staged apply are invalidated on cancellation/background. Peer keys use Keychain;
   decrypted EPUBs are bounded, hashed and parsed before managed-library insertion.
+  The session keeps a catalog of local books. It opens outgoing files on request,
+  rechecks library membership and verifies bytes before sending. Only received
+  files occupy the temporary shelf.
   Accepted newer progress for the open book uses the same automatic jump and
   return history as GitHub sync.
 
@@ -236,7 +235,7 @@ See [native typography](../docs/EPUB_NATIVE_TYPOGRAPHY.md) and
 `ios/scripts/check-reading-mode.sh` verifies preference migration and spread
 thresholds. `ios/scripts/check-layout.sh` includes continuous row coverage and
 within-page position restoration. In Debug, `--verify-reading-modes` reads
-Documents/reading-modes.epub (fixture: Tests/fixtures/native-reading-modes.epub),
+Documents/reading-modes.epub (fixture: ../core/tests/fixtures/native-reading-modes.epub),
 exercises the actual UIKit controller, and writes
 Library/Caches/reading-modes-verification.json with screenshots. The diagnostic
 also exercises 32/320/3200-chapter publications, reports initial layout counts and
@@ -311,11 +310,27 @@ online highlighting uses returned word boundaries; system speech and publisher
 layout highlight bounded text units/paragraphs. These highlights are transient.
 The publisher view adds an overlay without changing publication layout.
 
-This version supports foreground playback. Leaving the book stops the session;
-inactive scenes, audio interruptions and disconnected headphones pause it.
-Background/lock-screen playback and physical-device audio acceptance remain
-outside the verified scope. See [third-party notices](ThirdParty/README.md)
+Speech uses the background audio mode and publishes playback and paragraph
+controls to Now Playing. Switching apps or locking the screen leaves the
+session running independently of picture in picture. An audio interruption
+or disconnected headphones pause it. Leaving the book stops it. Long-running
+playback, lock-screen controls and route changes still need physical-device
+verification. See [third-party notices](ThirdParty/README.md)
 for the protocol checksum adapter's license and source.
+
+The [floating reader](../docs/FLOATING_READER.md) uses AVKit on supported
+devices. System skip controls move one screen at a time or change paragraphs
+in speech mode. Choose four compact lines (the default) or two larger lines before opening PiP.
+The layout, background color, text color and text transparency persist. Both layouts keep
+text above and below the central controls. The system playback bar reflects the
+current page within the chapter and disappears with the controls.
+On iPad the settings sheet previews the current book with optional illustrative
+controls. The compact layout fits up to 15 characters per line on iPad and
+12 on iPhone. The preview uses the same page selection and renderer as PiP.
+Closing captions keeps speech running. A Debug launch with `--verify-floating`
+writes frame and pagination checks to `Library/Caches/floating-verification.json`.
+`--verify-floating-ui` opens a fixture for the system PiP controls test on a
+portrait iPad simulator with the test bundle ID `local.reader.floating`.
 
 `ios/scripts/check-speech.sh` checks Unicode chunking, scalar coordinates,
 inline-image fragments, protocol frames, word offsets and checksum vectors.

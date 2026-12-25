@@ -95,17 +95,6 @@ fn annotation_row(ui: &mut egui::Ui, key: impl std::hash::Hash, height: f32) -> 
     Some(child)
 }
 
-fn block_text(block: &reader_core::epub::ContentBlock) -> String {
-    match block {
-        reader_core::epub::ContentBlock::Paragraph { spans, .. }
-        | reader_core::epub::ContentBlock::Heading { spans, .. } => {
-            spans.iter().map(|s| s.text.as_str()).collect()
-        }
-        reader_core::epub::ContentBlock::Image { alt, .. } => alt.clone().unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
 fn excerpt_parts(
     parts: impl IntoIterator<Item = (usize, String)>,
     first: usize,
@@ -267,7 +256,7 @@ impl ReaderApp {
                         .enumerate()
                         .skip(first)
                         .take(last.saturating_sub(first) + 1)
-                        .map(|(i, b)| (i, block_text(b))),
+                        .map(|(i, b)| (i, b.annotation_text())),
                     first,
                     last,
                     start,
@@ -783,7 +772,7 @@ mod editor_tests {
             .add_or_update_from_bytes(
                 directory,
                 "Annotations".into(),
-                include_bytes!("../../../ios/Tests/fixtures/native-reading-modes.epub"),
+                include_bytes!("../../../core/tests/fixtures/native-reading-modes.epub"),
                 0,
                 None,
             )

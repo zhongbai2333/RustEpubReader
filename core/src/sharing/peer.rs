@@ -181,6 +181,12 @@ impl PeerStore {
         self.merge_progress_versioned(remote, &Default::default())
     }
 
+    pub fn merge_record(&mut self, record: crate::cloud_progress::VersionedProgress) {
+        let versions =
+            std::iter::once((record.progress.book_hash.clone(), record.version)).collect();
+        self.merge_progress_versioned(&[record.progress], &versions);
+    }
+
     pub fn merge_progress_versioned(
         &mut self,
         remote: &[ProgressEntry],
@@ -305,6 +311,105 @@ pub fn start_server(
     Ok((listener, local_addr))
 }
 
+/// Read-only outbound inventory. Incoming books are always written to the
+/// session's data directory, never through these paths.
+pub struct PeerCatalog {
+    root: String,
+    by_hash: std::collections::BTreeMap<String, (SharedBookInfo, String, String)>,
+}
+
+impl PeerCatalog {
+    pub fn snapshot(root: &str) -> Result<Self, String> {
+        let mut by_hash = std::collections::BTreeMap::new();
+        for entry in crate::library::Library::read_snapshot(root)?.books {
+            let Ok(meta) = std::fs::metadata(&entry.path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let hash = crate::library::Library::load_book_config(root, &entry.id)?
+                .and_then(|cfg| cfg.file_hash)
+                .filter(|hash| crate::cloud_sync::valid_hash(hash))
+                .map(Ok)
+                .unwrap_or_else(|| crate::file_hash(&entry.path))?;
+            by_hash.entry(hash.clone()).or_insert_with(|| {
+                (
+                    SharedBookInfo {
+                        hash,
+                        title: entry.title,
+                        size: meta.len(),
+                    },
+                    entry.id,
+                    entry.path,
+                )
+            });
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            by_hash,
+        })
+    }
+
+    pub fn contains(&self, hash: &str) -> bool {
+        self.by_hash.contains_key(hash)
+    }
+
+    fn read(&self, hash: &str) -> Option<(String, Vec<u8>)> {
+        use std::io::Read;
+        const LIMIT: u64 = 100 * 1024 * 1024;
+        let (info, id, path) = self.by_hash.get(hash)?;
+        if info.size > LIMIT {
+            return None;
+        }
+        // A request may arrive long after listing. Recheck membership and open
+        // the file under the same lease. Do the actual read outside the lease.
+        let file = {
+            let _lease = crate::library::access::lock(&self.root).ok()?;
+            let live = crate::library::Library::read_snapshot(&self.root).ok()?;
+            if !live
+                .books
+                .iter()
+                .any(|book| &book.id == id && &book.path == path)
+            {
+                return None;
+            }
+            std::fs::File::open(path).ok()?
+        };
+        let mut data = Vec::with_capacity(info.size as usize);
+        file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 != info.size || crate::bytes_hash(&data) != hash {
+            return None;
+        }
+        Some((info.title.clone(), data))
+    }
+}
+
+pub enum PeerBooks<'a> {
+    Files(&'a str, &'a [String]),
+    Catalog(&'a PeerCatalog),
+}
+
+impl PeerBooks<'_> {
+    fn list(&self) -> Vec<SharedBookInfo> {
+        match self {
+            Self::Files(dir, extra) => list_local_books(dir, extra),
+            Self::Catalog(index) => index
+                .by_hash
+                .values()
+                .map(|(info, _, _)| info.clone())
+                .collect(),
+        }
+    }
+
+    fn read(&self, hash: &str) -> Option<(String, Vec<u8>)> {
+        match self {
+            Self::Files(dir, extra) => find_book_by_hash(dir, extra, hash),
+            Self::Catalog(index) => index.read(hash),
+        }
+    }
+}
+
 /// Handle a single client connection on the server side.
 ///
 /// Protocol:
@@ -321,6 +426,22 @@ pub fn handle_client(
     store: Arc<Mutex<PeerStore>>,
     extra_book_paths: &[String],
 ) -> Result<(), String> {
+    handle_client_with_books(
+        stream,
+        data_dir,
+        pin,
+        store,
+        PeerBooks::Files(books_dir, extra_book_paths),
+    )
+}
+
+pub fn handle_client_with_books(
+    stream: &mut TcpStream,
+    data_dir: &str,
+    pin: &str,
+    store: Arc<Mutex<PeerStore>>,
+    books: PeerBooks<'_>,
+) -> Result<(), String> {
     let peer_addr = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -332,7 +453,6 @@ pub fn handle_client(
         .set_write_timeout(Some(std::time::Duration::from_secs(30)))
         .ok();
     dbg_log!("SERVER: new client connection from {}", peer_addr);
-    dbg_log!("SERVER: expecting PIN (len={})", pin.len());
 
     let msg = read_message(stream)?;
     dbg_log!(
@@ -344,15 +464,7 @@ pub fn handle_client(
             device_id,
             device_name,
             pairing_uuid,
-        } => {
-            dbg_log!(
-                "SERVER: Hello from '{}' ({}), uuid={:?}",
-                device_name,
-                device_id,
-                pairing_uuid
-            );
-            (device_id.clone(), device_name.clone(), pairing_uuid.clone())
-        }
+        } => (device_id.clone(), device_name.clone(), pairing_uuid.clone()),
         other => {
             dbg_log!(
                 "SERVER: expected Hello, got {:?}",
@@ -422,9 +534,8 @@ pub fn handle_client(
                     &server_priv_key,
                     &remote_pk,
                     data_dir,
-                    books_dir,
                     &store,
-                    extra_book_paths,
+                    &books,
                 )
             });
         }
@@ -490,9 +601,8 @@ pub fn handle_client(
         &server_priv_key,
         &remote_pub_key,
         data_dir,
-        books_dir,
         &store,
-        extra_book_paths,
+        &books,
     )
 }
 
@@ -562,15 +672,8 @@ fn handle_pairing(
                 pin: client_pin,
                 public_key_pem,
             } => {
-                dbg_log!(
-                    "PAIRING: received PairRequest, client_pin_len={} server_pin_len={} match={}",
-                    client_pin.len(),
-                    pin.len(),
-                    client_pin == pin
-                );
                 if client_pin == pin {
                     let pairing_uuid = Uuid::new_v4().to_string();
-                    dbg_log!("PAIRING: PIN matched! pairing_uuid={}", pairing_uuid);
                     let (device_id, device_name) = {
                         let s = store
                             .lock()
@@ -632,9 +735,8 @@ fn handle_encrypted_session(
     server_priv_key: &str,
     _remote_pub_key: &str,
     data_dir: &str,
-    books_dir: &str,
     store: &Arc<Mutex<PeerStore>>,
-    extra_book_paths: &[String],
+    books: &PeerBooks<'_>,
 ) -> Result<(), String> {
     dbg_log!("SESSION: waiting for SessionKey...");
     // Receive AES session key (encrypted with our RSA public key)
@@ -702,7 +804,7 @@ fn handle_encrypted_session(
         };
         match cmd {
             Message::ListBooks => {
-                let books = list_local_books(books_dir, extra_book_paths);
+                let books = books.list();
                 dbg_log!("SESSION: ListBooks -> returning {} books", books.len());
                 crypto::write_encrypted_message(
                     stream,
@@ -711,31 +813,29 @@ fn handle_encrypted_session(
                     &mut send_counter,
                 )?;
             }
-            Message::RequestBook { hash } => {
-                match find_book_by_hash(books_dir, extra_book_paths, &hash) {
-                    Some((title, data)) => {
-                        crypto::write_encrypted_message(
-                            stream,
-                            &Message::BookData {
-                                title,
-                                hash: hash.clone(),
-                                size: data.len() as u64,
-                            },
-                            &aes_key,
-                            &mut send_counter,
-                        )?;
-                        crypto::write_encrypted_raw(stream, &aes_key, &mut send_counter, &data)?;
-                    }
-                    None => {
-                        crypto::write_encrypted_message(
-                            stream,
-                            &Message::BookNotFound { hash },
-                            &aes_key,
-                            &mut send_counter,
-                        )?;
-                    }
+            Message::RequestBook { hash } => match books.read(&hash) {
+                Some((title, data)) => {
+                    crypto::write_encrypted_message(
+                        stream,
+                        &Message::BookData {
+                            title,
+                            hash: hash.clone(),
+                            size: data.len() as u64,
+                        },
+                        &aes_key,
+                        &mut send_counter,
+                    )?;
+                    crypto::write_encrypted_raw(stream, &aes_key, &mut send_counter, &data)?;
                 }
-            }
+                None => {
+                    crypto::write_encrypted_message(
+                        stream,
+                        &Message::BookNotFound { hash },
+                        &aes_key,
+                        &mut send_counter,
+                    )?;
+                }
+            },
             Message::SendBook { title, hash, size } => {
                 let data = crypto::read_encrypted_raw_limited(
                     stream,
@@ -812,12 +912,6 @@ pub fn connect_to_peer(
     remote_device_id: Option<&str>,
     pin: Option<&str>,
 ) -> Result<(TcpStream, [u8; 32], u64, u64), String> {
-    dbg_log!(
-        "CONNECT: connecting to addr={} remote_id={:?} pin={:?}",
-        addr,
-        remote_device_id,
-        pin
-    );
     let stream = TcpStream::connect(addr).map_err(|e| {
         dbg_log!("CONNECT: TCP connect failed: {}", e);
         format!("连接失败: {e}")
@@ -841,7 +935,6 @@ pub fn connect_with_stream(
     let pairing_uuid = remote_device_id
         .and_then(|id| store.find_paired(id))
         .map(|p| p.pairing_uuid.clone());
-    dbg_log!("CONNECT: stored pairing_uuid={:?}", pairing_uuid);
 
     write_message(
         &mut stream,
@@ -863,7 +956,6 @@ pub fn connect_with_stream(
             );
             // Need to pair — requires PIN
             let pin = pin.ok_or("需要配对 PIN")?;
-            dbg_log!("CONNECT: using PIN='{}'", pin);
 
             // Step 1: ECDH key exchange
             let server_ecdh_bytes = base64_decode(&ecdh_public_key)?;
@@ -895,7 +987,6 @@ pub fn connect_with_stream(
 
             // Step 2: Send PIN + RSA public key (encrypted with ECDH-derived key)
             let my_pub_key = store.public_key_pem.clone();
-            dbg_log!("CONNECT: sending encrypted PairRequest with pin='{}'", pin);
             crypto::write_encrypted_message(
                 &mut stream,
                 &Message::PairRequest {
@@ -915,11 +1006,6 @@ pub fn connect_with_stream(
                     device_name,
                     device_id,
                 } => {
-                    dbg_log!(
-                        "CONNECT: PairAccepted! uuid={} device={}",
-                        pairing_uuid,
-                        device_name
-                    );
                     let remote_id = device_id
                         .or_else(|| remote_device_id.map(str::to_string))
                         .unwrap_or_else(|| "unknown".to_string());
@@ -944,11 +1030,6 @@ pub fn connect_with_stream(
             nonce,
             pairing_uuid: server_uuid,
         } => {
-            dbg_log!(
-                "CONNECT: got Challenge, server_uuid={} our_uuid={:?}",
-                server_uuid,
-                pairing_uuid
-            );
             // Already paired — verify UUID and respond to challenge
             if pairing_uuid.as_deref() != Some(&server_uuid) {
                 dbg_log!("CONNECT: UUID mismatch!");
@@ -1056,6 +1137,26 @@ pub fn auto_sync_session(
     books_dir: &str,
     extra_book_paths: &[String],
 ) -> Result<(Vec<ProgressEntry>, Vec<SharedBookInfo>), String> {
+    auto_sync_session_with_books(
+        stream,
+        aes_key,
+        send_ctr,
+        recv_ctr,
+        store,
+        data_dir,
+        PeerBooks::Files(books_dir, extra_book_paths),
+    )
+}
+
+pub fn auto_sync_session_with_books(
+    stream: &mut TcpStream,
+    aes_key: &[u8; 32],
+    send_ctr: &mut u64,
+    recv_ctr: &mut u64,
+    store: &mut PeerStore,
+    data_dir: &str,
+    books: PeerBooks<'_>,
+) -> Result<(Vec<ProgressEntry>, Vec<SharedBookInfo>), String> {
     dbg_log!(
         "SYNC: starting auto_sync, progress entries={}",
         store.progress.len()
@@ -1102,10 +1203,11 @@ pub fn auto_sync_session(
             books: remote_books,
         } => {
             dbg_log!("SYNC: remote has {} books", remote_books.len());
-            let local_books = list_local_books(books_dir, extra_book_paths);
+            let mut local_books: std::collections::HashSet<_> =
+                books.list().into_iter().map(|b| b.hash).collect();
             dbg_log!("SYNC: local has {} books", local_books.len());
             for rb in &remote_books {
-                if !local_books.iter().any(|lb| lb.hash == rb.hash) {
+                if local_books.insert(rb.hash.clone()) {
                     dbg_log!(
                         "SYNC: downloading missing book: {} (hash={})",
                         rb.title,
@@ -1364,289 +1466,116 @@ mod tests {
         assert!(live.is_paired("second"));
     }
 
-    /// Test the full pairing flow: client sends correct PIN, server accepts.
-    #[test]
-    fn test_pairing_correct_pin() {
-        let tmp = std::env::temp_dir().join("epub_pair_test");
-        let server_dir = tmp.join("server");
-        let client_dir = tmp.join("client");
-        let _ = std::fs::create_dir_all(&server_dir);
-        let _ = std::fs::create_dir_all(&client_dir);
-
-        let server_data = server_dir.to_string_lossy().to_string();
-        let client_data = client_dir.to_string_lossy().to_string();
-
-        let server_pin = "1234";
-
-        let server_store = PeerStore::load(&server_data);
-        let server_device_id = server_store.device_id.clone();
-        let server_store_arc = Arc::new(Mutex::new(server_store));
-
-        let mut client_store = PeerStore::load(&client_data);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let ss = server_store_arc.clone();
-        let sd = server_data.clone();
-        let pin = server_pin.to_string();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+    struct Pairing {
+        _dir: tempfile::TempDir,
+        server_root: String,
+        client_root: String,
+        server_id: String,
+        server: Arc<Mutex<PeerStore>>,
+        client: PeerStore,
+    }
+    impl Pairing {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let server_root = dir.path().join("server");
+            let client_root = dir.path().join("client");
+            std::fs::create_dir(&server_root).unwrap();
+            std::fs::create_dir(&client_root).unwrap();
+            let server_root = server_root.to_string_lossy().into_owned();
+            let client_root = client_root.to_string_lossy().into_owned();
+            let server = PeerStore::load(&server_root);
+            let client = PeerStore::load(&client_root);
+            Self {
+                _dir: dir,
+                server_root,
+                client_root,
+                server_id: server.device_id.clone(),
+                server: Arc::new(Mutex::new(server)),
+                client,
+            }
+        }
+        fn connect(&mut self, known: bool, pin: Option<&str>) -> Result<(), String> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let store = self.server.clone();
+            let root = self.server_root.clone();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                handle_client(&mut stream, &sd, &sd, &pin, ss, &[])
-            } else {
-                Err("accept failed".into())
-            }
-        });
-
-        let result = connect_to_peer(
-            &addr,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            Some(server_pin),
-        );
-        assert!(result.is_ok(), "connect_to_peer failed: {:?}", result.err());
-
-        let _ = server_thread.join();
-
-        assert!(
-            !client_store.paired.is_empty(),
-            "Client should have paired device"
-        );
-        let server_s = server_store_arc.lock().unwrap();
-        assert!(
-            !server_s.paired.is_empty(),
-            "Server should have paired device"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+                    .unwrap();
+                // Pairing is followed by optional sync. The test client closes after auth.
+                let _ = handle_client(&mut stream, &root, &root, "1234", store, &[]);
+            });
+            // Drop the open socket before joining the worker waiting for a sync request.
+            let result = connect_to_peer(
+                &addr,
+                &mut self.client,
+                &self.client_root,
+                known.then_some(self.server_id.as_str()),
+                pin,
+            )
+            .map(drop);
+            worker.join().unwrap();
+            result
+        }
     }
 
-    /// Test that wrong PIN is rejected.
+    #[test]
+    fn pairing_persists_both_identities_and_reconnects_without_a_pin() {
+        let mut pair = Pairing::new();
+        pair.connect(true, Some("1234")).unwrap();
+        assert!(pair.client.is_paired(&pair.server_id));
+        assert!(pair
+            .server
+            .lock()
+            .unwrap()
+            .is_paired(&pair.client.device_id));
+        pair.connect(true, None).unwrap();
+    }
+
     #[test]
     fn test_pairing_wrong_pin() {
-        let tmp = std::env::temp_dir().join("epub_wrongpin_test");
-        let server_dir = tmp.join("server");
-        let client_dir = tmp.join("client");
-        let _ = std::fs::create_dir_all(&server_dir);
-        let _ = std::fs::create_dir_all(&client_dir);
-
-        let server_data = server_dir.to_string_lossy().to_string();
-        let client_data = client_dir.to_string_lossy().to_string();
-
-        let server_pin = "1234";
-
-        let server_store = PeerStore::load(&server_data);
-        let server_device_id = server_store.device_id.clone();
-        let server_store_arc = Arc::new(Mutex::new(server_store));
-
-        let mut client_store = PeerStore::load(&client_data);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let ss = server_store_arc.clone();
-        let sd = server_data.clone();
-        let pin = server_pin.to_string();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                let _ = handle_client(&mut stream, &sd, &sd, &pin, ss, &[]);
-            }
-        });
-
-        let result = connect_to_peer(
-            &addr,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            Some("5678"),
-        );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("PIN"));
-
-        let _ = server_thread.join();
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// Test that re-authentication works after initial pairing.
-    #[test]
-    fn test_reauth_after_pairing() {
-        let tmp = std::env::temp_dir().join("epub_reauth_test");
-        let server_dir = tmp.join("server");
-        let client_dir = tmp.join("client");
-        let _ = std::fs::create_dir_all(&server_dir);
-        let _ = std::fs::create_dir_all(&client_dir);
-
-        let server_data = server_dir.to_string_lossy().to_string();
-        let client_data = client_dir.to_string_lossy().to_string();
-
-        let server_pin = "9999";
-
-        let server_store = PeerStore::load(&server_data);
-        let server_device_id = server_store.device_id.clone();
-        let server_store_arc = Arc::new(Mutex::new(server_store));
-
-        let mut client_store = PeerStore::load(&client_data);
-
-        // ── First: pair ──
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let ss = server_store_arc.clone();
-        let sd = server_data.clone();
-        let pin = server_pin.to_string();
-        let t = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                handle_client(&mut stream, &sd, &sd, &pin, ss, &[])
-            } else {
-                Err("accept failed".into())
-            }
-        });
-
-        let result = connect_to_peer(
-            &addr,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            Some(server_pin),
-        );
-        assert!(result.is_ok(), "First pairing failed: {:?}", result.err());
-        let _ = t.join();
-
-        // ── Second: re-authenticate ──
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap().to_string();
-
-        let ss2 = server_store_arc.clone();
-        let sd2 = server_data.clone();
-        let pin2 = server_pin.to_string();
-        let t2 = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener2.accept() {
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                handle_client(&mut stream, &sd2, &sd2, &pin2, ss2, &[])
-            } else {
-                Err("accept failed".into())
-            }
-        });
-
-        // Re-connect — this time should use challenge-response, no PIN needed
-        let result2 = connect_to_peer(
-            &addr2,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            None,
-        );
-        assert!(result2.is_ok(), "Re-auth failed: {:?}", result2.err());
-        let _ = t2.join();
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        let mut pair = Pairing::new();
+        assert!(pair
+            .connect(true, Some("5678"))
+            .unwrap_err()
+            .contains("PIN"));
+        assert!(pair.client.paired.is_empty());
+        assert!(pair.server.lock().unwrap().paired.is_empty());
     }
 
     #[test]
     fn test_manual_pairing_without_remote_id_should_store_real_server_id() {
-        let tmp = std::env::temp_dir().join("epub_manual_pair_remote_id_test");
-        let server_dir = tmp.join("server");
-        let client_dir = tmp.join("client");
-        let _ = std::fs::create_dir_all(&server_dir);
-        let _ = std::fs::create_dir_all(&client_dir);
+        let mut pair = Pairing::new();
+        pair.connect(false, Some("1234")).unwrap();
+        assert!(pair.client.is_paired(&pair.server_id));
+        assert!(!pair.client.is_paired("unknown"));
+        pair.connect(true, None).unwrap();
+    }
 
-        let server_data = server_dir.to_string_lossy().to_string();
-        let client_data = client_dir.to_string_lossy().to_string();
-        let server_pin = "1357";
-
-        let server_store = PeerStore::load(&server_data);
-        let server_device_id = server_store.device_id.clone();
-        let server_store_arc = Arc::new(Mutex::new(server_store));
-
-        let mut client_store = PeerStore::load(&client_data);
-
-        // First connect manually without knowing remote device_id.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let ss = server_store_arc.clone();
-        let sd = server_data.clone();
-        let pin = server_pin.to_string();
-        let t = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .ok();
-            handle_client(&mut stream, &sd, &sd, &pin, ss, &[])
-        });
-
-        let first = connect_to_peer(
-            &addr,
-            &mut client_store,
-            &client_data,
-            None,
-            Some(server_pin),
-        );
-        assert!(
-            first.is_ok(),
-            "manual pairing without remote id failed: {:?}",
-            first.err()
-        );
-        let _ = t.join();
-
-        assert!(
-            client_store
-                .paired
-                .iter()
-                .any(|p| p.device_id == server_device_id),
-            "client should store the server's real device_id after pairing"
-        );
-        assert!(
-            client_store.paired.iter().all(|p| p.device_id != "unknown"),
-            "client should no longer fall back to an 'unknown' paired device entry"
-        );
-
-        // Then reconnect using the discovered/real device_id without PIN.
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap().to_string();
-        let ss2 = server_store_arc.clone();
-        let sd2 = server_data.clone();
-        let pin2 = server_pin.to_string();
-        let t2 = std::thread::spawn(move || {
-            let (mut stream, _) = listener2.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .ok();
-            handle_client(&mut stream, &sd2, &sd2, &pin2, ss2, &[])
-        });
-
-        let second = connect_to_peer(
-            &addr2,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            None,
-        );
-        assert!(
-            second.is_ok(),
-            "reconnect using stored real device_id should not need PIN: {:?}",
-            second.err()
-        );
-        let _ = t2.join();
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[test]
+    fn outbound_catalog_never_serves_replaced_or_removed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let mut library = crate::library::Library::load_from(root).unwrap();
+        let entry = library
+            .add_or_update_from_bytes(root, "Book".into(), b"first", 0, None)
+            .unwrap();
+        let catalog = PeerCatalog::snapshot(root).unwrap();
+        let hash = crate::bytes_hash(b"first");
+        assert_eq!(catalog.read(&hash).unwrap().1, b"first");
+        std::fs::write(&entry.path, b"other").unwrap();
+        assert!(catalog.read(&hash).is_none());
+        std::fs::write(&entry.path, b"first").unwrap();
+        library.hide_by_path(root, &entry.path).unwrap();
+        assert!(catalog.read(&hash).is_none());
     }
 
     #[test]
     fn test_list_local_books_includes_extra_paths() {
-        let tmp = std::env::temp_dir().join("epub_list_local_books_extra_paths_test");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
         let books_dir = tmp.join("books");
         let _ = std::fs::create_dir_all(&books_dir);
 
@@ -1662,8 +1591,6 @@ mod tests {
             books[0].hash,
             crate::epub::EpubBook::file_hash(&external_str).unwrap()
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1727,91 +1654,29 @@ mod tests {
 
     #[test]
     fn test_reauth_with_stale_server_pubkey_should_self_heal() {
-        let tmp = std::env::temp_dir().join("epub_reauth_stale_server_pubkey_test");
-        let server_dir = tmp.join("server");
-        let client_dir = tmp.join("client");
-        let _ = std::fs::create_dir_all(&server_dir);
-        let _ = std::fs::create_dir_all(&client_dir);
-
-        let server_data = server_dir.to_string_lossy().to_string();
-        let client_data = client_dir.to_string_lossy().to_string();
-        let server_pin = "2468";
-
-        let server_store = PeerStore::load(&server_data);
-        let server_device_id = server_store.device_id.clone();
-        let server_store_arc = Arc::new(Mutex::new(server_store));
-
-        let mut client_store = PeerStore::load(&client_data);
-
-        // First connect/pair normally.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let ss = server_store_arc.clone();
-        let sd = server_data.clone();
-        let pin = server_pin.to_string();
-        let t = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                handle_client(&mut stream, &sd, &sd, &pin, ss, &[])
-            } else {
-                Err("accept failed".into())
-            }
-        });
-
-        let first = connect_to_peer(
-            &addr,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            Some(server_pin),
-        );
-        assert!(first.is_ok(), "first pairing failed: {:?}", first.err());
-        let _ = t.join();
-
-        // Corrupt the stored server pubkey on client with another valid pubkey.
+        let mut pair = Pairing::new();
+        pair.connect(true, Some("1234")).unwrap();
+        let original = pair
+            .client
+            .find_paired(&pair.server_id)
+            .unwrap()
+            .remote_public_key_pem
+            .clone();
         let (_, wrong_pub) = crypto::generate_rsa_keypair().unwrap();
-        if let Some(p) = client_store
+        pair.client
             .paired
             .iter_mut()
-            .find(|p| p.device_id == server_device_id)
-        {
-            p.remote_public_key_pem = wrong_pub;
-        }
-        client_store.save(&client_data);
-
-        // Re-auth should still succeed because server now sends current pubkey in Authenticated.
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap().to_string();
-        let ss2 = server_store_arc.clone();
-        let sd2 = server_data.clone();
-        let pin2 = server_pin.to_string();
-        let t2 = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener2.accept() {
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .ok();
-                handle_client(&mut stream, &sd2, &sd2, &pin2, ss2, &[])
-            } else {
-                Err("accept failed".into())
-            }
-        });
-
-        let second = connect_to_peer(
-            &addr2,
-            &mut client_store,
-            &client_data,
-            Some(&server_device_id),
-            None,
+            .find(|p| p.device_id == pair.server_id)
+            .unwrap()
+            .remote_public_key_pem = wrong_pub;
+        pair.client.save(&pair.client_root);
+        pair.connect(true, None).unwrap();
+        assert_eq!(
+            pair.client
+                .find_paired(&pair.server_id)
+                .unwrap()
+                .remote_public_key_pem,
+            original
         );
-        assert!(
-            second.is_ok(),
-            "reauth with stale pubkey should self-heal but failed: {:?}",
-            second.err()
-        );
-        let _ = t2.join();
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

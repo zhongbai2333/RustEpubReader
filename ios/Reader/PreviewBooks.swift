@@ -49,7 +49,26 @@ struct NativeStyle: Decodable, Sendable, Equatable {
 }
 struct NativePresentation: Decodable, Sendable { let styles: [NativeStyle]; let errors: [String] }
 struct BookBlock: Decodable, Equatable { var native_style: NativeStyle? = nil; let type: String; let core_block: Int?; let core_char_offset: Int?; let level: Int?; let spans: [BookSpan]?; let data: String?; let alt: String? }
-struct BookChapter: Decodable, Equatable { let title: String; let blocks: [BookBlock] }
+// A paragraph split by an illustration can have several rendered fragments.
+// Search, speech and proofreading all refer to the unsplit scalar coordinates.
+struct BookTextFragment: Sendable {
+    let block: Int
+    let offset: Int
+    let text: String
+}
+
+struct BookChapter: Decodable, Equatable {
+    let title: String
+    let blocks: [BookBlock]
+
+    var textFragments: [BookTextFragment] {
+        blocks.enumerated().compactMap { index, block in
+            guard block.type == "Paragraph" || block.type == "Heading" else { return nil }
+            return BookTextFragment(block: block.core_block ?? index, offset: block.core_char_offset ?? 0,
+                                    text: (block.spans ?? []).map(\.text).joined())
+        }
+    }
+}
 struct BookTOC: Decodable { let title: String; let chapter_index: Int }
 // The chapter catalogue stays small; decoded bodies are retained in a bounded
 // cache shared by the reader, search and speech without copying the publication.
@@ -114,14 +133,13 @@ struct PreviewBook: Decodable, Identifiable {
         } else {chapterSource=nil}
     }
 }
-struct CloudProgress: Decodable, Identifiable {
-    let book_hash: String
+// Local viewport notices are distinct from the wire record. The core has
+// already checked the content hash. Keep the target path across async handoffs.
+struct CloudProgress: Decodable, Equatable {
+    let path: String
     let chapter: Int
     let block: Int
     let char_offset: Int
-    let chapter_title: String?
-    let timestamp: UInt64
-    var id: String { "\(book_hash)-\(timestamp)-\(chapter)-\(block)-\(char_offset)" }
     var anchor: ReadingAnchor { .init(chapter: chapter, block: block, charOffset: char_offset) }
 }
 struct BookTransferFailure: Decodable, Identifiable {
@@ -159,7 +177,7 @@ struct SyncMeter: Decodable {
 
 @MainActor final class PreviewLibrary: ObservableObject {
     @Published var books: [LibraryEntry] = [] {
-        didSet { recentBooks = books.sorted { $0.lastOpened == $1.lastOpened ? $0.title < $1.title : $0.lastOpened > $1.lastOpened } }
+        didSet { cachedRecentBooks = nil }
     }
     @Published var anchors: [String: ReadingAnchor] = [:]
     @Published var archived: [ArchivedEntry] = []
@@ -179,9 +197,15 @@ struct SyncMeter: Decodable {
     @Published var txtImport: TxtImportRequest?
     private var saveTask: Task<Void, Never>?
     private var pendingOpenToken: UInt64?
-    private var saveRevisions: [String:UInt64] = [:]
+    private var pendingSaves: [String: (anchor: ReadingAnchor, editedAt: UInt64)] = [:]
     var recent: String { recentBooks.first(where: { $0.lastOpened > 0 })?.id ?? "" }
-    private(set) var recentBooks: [LibraryEntry] = []
+    private var cachedRecentBooks: [LibraryEntry]?
+    var recentBooks: [LibraryEntry] {
+        if let cachedRecentBooks { return cachedRecentBooks }
+        let sorted = books.sorted { $0.lastOpened == $1.lastOpened ? $0.title < $1.title : $0.lastOpened > $1.lastOpened }
+        cachedRecentBooks = sorted
+        return sorted
+    }
     init(rootOverride: URL? = nil) {
         let documents = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let root = rootOverride ?? documents.appendingPathComponent("ReaderLibrary", isDirectory: true)
@@ -197,12 +221,28 @@ struct SyncMeter: Decodable {
     }
     func reload() async {
         do {
-            let loaded = try await store.library(); books = loaded
-            archived = try await store.archiveList()
-            classification = try await store.categories()
-            anchors = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0.anchor) })
+            let revision = progressRevision
+            let loaded = try await store.library()
+            let archive = try await store.archiveList()
+            let categories = try await store.categories()
+            guard !Task.isCancelled else { return }
+            books = loaded
+            archived = archive
+            classification = categories
+            if progressRevision == revision {
+                anchors = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0.anchor) })
+            }
         } catch { fail(error, title: L("library.error_read_failed")) }
     }
+    func receive(_ summary: SyncSummary, since start: UInt64? = nil) async {
+        let revision = start ?? progressRevision
+        await reload()
+        guard !Task.isCancelled, let position = summary.offer, position.path == openPath,
+              revision == progressRevision,
+              books.contains(where: { $0.path == position.path && $0.anchor == position.anchor }) else { return }
+        offer = position
+    }
+
     func importBooks(_ urls: [URL]) async {
         guard !busy else { return }
         if urls.count == 1, let url=urls.first { await importBook(url); return }
@@ -265,6 +305,7 @@ struct SyncMeter: Decodable {
             let book = try await store.open(id: entry.id, token: token)
             guard pendingOpenToken == token else { return nil }
             progressRevision &+= 1 // Reopening the same page still changes recent-reading metadata.
+            offer = nil
             openPath = book.entry.path
             save(book.entry.anchor, for: book)
             return book
@@ -280,22 +321,31 @@ struct SyncMeter: Decodable {
     }
     func save(_ anchor: ReadingAnchor, for book: PreviewBook) {
         guard books.contains(where: {$0.id==book.id}) else { return }
-        if anchors[book.id] != anchor { progressRevision &+= 1 }
+        if anchors[book.id] != anchor {
+            progressRevision &+= 1
+            if offer?.path == book.entry.path { offer = nil }
+        }
         anchors[book.id] = anchor
-        saveRevisions[book.id,default:0] &+= 1
-        let saveRevision=saveRevisions[book.id]!
-        let editedAt=UInt64(Date().timeIntervalSince1970*1000)
-        let previous = saveTask, store = self.store
+        // Keep only the last unstarted edit per book. One writer and one
+        // background assertion drain the burst, even across a book switch.
+        pendingSaves[book.id] = (anchor, UInt64(Date().timeIntervalSince1970 * 1000))
+        guard saveTask == nil else { return }
         let backgroundID = UIApplication.shared.beginBackgroundTask(withName: "Save reading position")
         saveTask = Task {
-            await previous?.value
-            defer { if backgroundID != .invalid { UIApplication.shared.endBackgroundTask(backgroundID) } }
-            guard saveRevisions[book.id] == saveRevision else { return }
-            do {
-                let saved = try await store.save(id: book.id, anchor: anchor, editedAt: editedAt)
-                if let index = books.firstIndex(where: { $0.id == book.id }) { books[index] = saved }
-                if anchors[book.id] == anchor { anchors[book.id] = saved.anchor }
-            } catch { fail(error, title: L("reader.error_save_progress_failed")) }
+            defer {
+                saveTask = nil
+                if backgroundID != .invalid { UIApplication.shared.endBackgroundTask(backgroundID) }
+            }
+            while let (id, edit) = pendingSaves.popFirst() {
+                do {
+                    let saved = try await store.save(id: id, anchor: edit.anchor, editedAt: edit.editedAt)
+                    guard pendingSaves[id] == nil else { continue }
+                    if let index = books.firstIndex(where: { $0.id == id }) { books[index] = saved }
+                    if anchors[id] == edit.anchor { anchors[id] = saved.anchor }
+                } catch {
+                    if pendingSaves[id] == nil { fail(error, title: L("reader.error_save_progress_failed")) }
+                }
+            }
         }
     }
     func flush() async { await saveTask?.value }

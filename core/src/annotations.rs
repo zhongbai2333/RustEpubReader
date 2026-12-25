@@ -353,6 +353,22 @@ pub fn command(root: &str, request: &Value) -> Result<Value, String> {
     match request["action"].as_str() {
         Some("export") => serde_json::to_value(export_markdown(root, id)?)
             .map_err(|_| "Cannot encode Markdown export".into()),
+        Some("remove_chapter_bookmarks") => {
+            let chapter = request["chapter"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Invalid bookmark chapter")?;
+            let mut config = load_config(root, id)?.ok_or("Book is no longer available")?;
+            let count = config.bookmarks.len();
+            config
+                .bookmarks
+                .retain(|bookmark| bookmark.chapter != chapter);
+            let removed = count - config.bookmarks.len();
+            if removed > 0 {
+                save_config(root, &mut config)?;
+            }
+            Ok(serde_json::json!({"removed": removed}))
+        }
         Some("note") => {
             let highlight = request["highlight_id"]
                 .as_str()

@@ -2,12 +2,7 @@ use crate::app::ReaderApp;
 use eframe::egui::{self, epaint::ClippedShape};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct ReaderLocation {
-    pub chapter: usize,
-    pub block: usize,
-    pub char_offset: usize,
-}
+pub(crate) use reader_core::library::ReaderLocation;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReturnPoint {
@@ -25,12 +20,20 @@ pub(crate) enum NavigationKind {
 
 type LoadResult = std::sync::mpsc::Receiver<Result<(), String>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChapterLanding {
+    First,
+    Last,
+}
+
 #[derive(Default)]
 pub(crate) struct ReaderNavigation {
     pub history: Vec<ReturnPoint>,
     pending: Option<(ReaderLocation, NavigationKind, ReaderLocation, LoadResult)>,
     pub expanded_until: f64,
     pub restored_locator: Option<ReaderLocation>,
+    /// Resolve after pagination. A chapter can have a different last spread after reflow.
+    pub(super) pending_chapter_turn: Option<ChapterLanding>,
     previous: Vec<ClippedShape>,
     previous_textures: Vec<egui::TextureHandle>,
     fading: Vec<ClippedShape>,
@@ -169,7 +172,26 @@ impl ReaderApp {
         let Some(book) = self.book.as_ref() else {
             return;
         };
-        if target.chapter >= book.chapters.len() || target == self.reader_location() {
+        if target.chapter >= book.chapters.len() {
+            return;
+        }
+        if target == self.reader_location() {
+            if kind == NavigationKind::Remote {
+                if self.reader_navigation.pending_remote_from(target) {
+                    self.reader_navigation.pending = None;
+                }
+                self.mark_position_restored(target);
+            } else if kind == NavigationKind::Return
+                && self
+                    .reader_navigation
+                    .history
+                    .last()
+                    .is_some_and(|point| point.location == target)
+            {
+                // A sequential turn may have already reached the top return point.
+                self.reader_navigation.history.pop();
+                self.persist_reader_navigation();
+            }
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -179,8 +201,13 @@ impl ReaderApp {
         let ctx = self.last_egui_ctx.clone();
         std::thread::spawn(move || {
             let result = if let Some(store) = store {
-                (target.chapter.saturating_sub(1)..(target.chapter + 2).min(count))
-                    .try_for_each(|index| store.prefetch(index))
+                store.prefetch(target.chapter).map(|()| {
+                    for i in target.chapter.saturating_sub(1)..(target.chapter + 2).min(count) {
+                        if i != target.chapter {
+                            let _ = store.prefetch(i);
+                        }
+                    }
+                })
             } else {
                 Ok(())
             };
@@ -258,7 +285,7 @@ impl ReaderApp {
             self.reader_navigation.started = None;
             self.reader_navigation.begin_fade = false;
         }
-        self.page_curl.clear();
+        self.cancel_page_turn();
         self.tts_detach_view();
         self.text_selection = None;
         self.reader_navigation.restored_locator = Some(target);
@@ -270,20 +297,11 @@ impl ReaderApp {
         self.pages_dirty = true;
         self.current_page = 0;
         if kind == NavigationKind::Remote {
-            self.last_synced_chapter = Some(target.chapter);
-            self.last_synced_block = Some(target.block);
-            self.last_synced_char_offset = Some(target.char_offset);
-        }
-        if kind == NavigationKind::Remote {
-            // The producer committed the revision before this animated UI notification.
-            self.position_save_due = None;
+            self.mark_position_restored(target);
         } else {
-            self.position_save_modified_ms = reader_core::now_millis();
-            self.position_save_due = Some(std::time::Instant::now());
-            if let Err(error) = self.flush_reading_position_for_backup() {
-                self.error_msg = Some(error);
-            }
+            self.save_position_now();
         }
+        self.csc_trigger_window();
         let now = self
             .last_egui_ctx
             .as_ref()

@@ -6,9 +6,9 @@ mod sync;
 mod txt_import;
 use reader_core::{
     cloud_sync::{valid_device_id, SyncJournal},
-    epub::{ContentBlock, EpubBook},
+    epub::EpubBook,
+    library::ReaderLocation,
     library::{BookEntry, Library},
-    sharing::ProgressEntry,
 };
 use serde_json::{json, Value};
 use std::{
@@ -58,6 +58,23 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
     pending: None,
 });
 
+/// # Safety
+/// `text` must point to a NUL-terminated UTF-8 string borrowed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn reader_ios_floating_delay_ms(
+    text: *const c_char,
+    speed: i32,
+    image_seconds: i32,
+    after_manual_turn: bool,
+) -> u64 {
+    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+    reader_core::floating::PageTiming::from(text.as_ref()).delay_ms(
+        speed,
+        image_seconds,
+        after_manual_turn,
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn reader_ios_stop_nearby() {
     nearby::stop();
@@ -76,6 +93,23 @@ fn number(v: &Value, key: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("Invalid {key}"))
 }
 fn entry(root: &str, id: &str) -> Result<BookEntry, String> {
+    // Save and chapter requests target one already-open book. Full catalog
+    // migration belongs to shelf loading or recovery of a legacy entry.
+    if let Ok(snapshot) = Library::read_snapshot(root) {
+        let item = snapshot
+            .books
+            .into_iter()
+            .find(|b| b.id == id)
+            .ok_or("Book is no longer in the library")?;
+        let managed = PathBuf::from(root).join("books").join(format!("{id}.epub"));
+        if uuid::Uuid::parse_str(id).is_ok()
+            && managed == std::path::Path::new(&item.path)
+            && managed.is_file()
+            && managed.with_extension("json").is_file()
+        {
+            return Ok(item);
+        }
+    }
     Library::load_from(root)?
         .books
         .into_iter()
@@ -112,31 +146,6 @@ fn book(root: &str, entry: &BookEntry) -> Result<Arc<EpubBook>, String> {
     let parsed = Arc::new(parsed);
     *cached = Some((root.into(), entry.id.clone(), parsed.clone()));
     Ok(parsed)
-}
-fn validate_position(
-    b: &EpubBook,
-    chapter: usize,
-    block: usize,
-    offset: usize,
-) -> Result<(), String> {
-    let ch = b.chapter(chapter)?;
-    if ch.blocks.is_empty() && block == 0 && offset == 0 {
-        return Ok(());
-    }
-    let content = ch
-        .blocks
-        .get(block)
-        .ok_or("Reading block is out of range")?;
-    let count = match content {
-        ContentBlock::Heading { spans, .. } | ContentBlock::Paragraph { spans, .. } => {
-            spans.iter().map(|s| s.text.chars().count()).sum()
-        }
-        _ => 0,
-    };
-    if offset > count {
-        return Err("Reading character offset is out of range".into());
-    }
-    Ok(())
 }
 static OPEN_OPERATIONS: std::sync::LazyLock<reader_core::open_operation::Registry> =
     std::sync::LazyLock::new(Default::default);
@@ -258,34 +267,32 @@ fn dispatch_inner(v: Value) -> Result<Value, String> {
                 cancel: cancel.clone(),
                 armed: true,
             };
-            let result = sync::run(
-                root,
-                device,
+            let request = reader_core::github_sync::mobile::SyncRequest {
                 token,
                 owner,
-                cancel.clone(),
-                v["count_contributions"].as_bool().unwrap_or(false),
-                match v["phase"].as_str().unwrap_or("progress") {
+                cancel: cancel.clone(),
+                count_contributions: v["count_contributions"].as_bool().unwrap_or(false),
+                phase: match v["phase"].as_str().unwrap_or("progress") {
                     "progress" => reader_core::github_sync::SyncPhase::Progress,
                     "books" => reader_core::github_sync::SyncPhase::Books,
                     _ => return Err("Invalid sync phase".into()),
                 },
-                v["retry_failed"].as_bool().unwrap_or(false),
-            );
+                retry_failed: v["retry_failed"].as_bool().unwrap_or(false),
+            };
+            let result = sync::run(root, device, request);
             let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-            reset.armed = false;
-            session.active = None;
-            if session.epoch != epoch || cancel.load(Ordering::SeqCst) {
-                sync::discard_staging(root);
-                return Err("Sync cancelled".into());
-            }
             let result = match result {
-                Ok(value) => value,
-                Err(error) => {
+                Ok(value) if session.epoch == epoch && !cancel.load(Ordering::SeqCst) => value,
+                stale => {
+                    // Keep the active slot until cleanup finishes, without holding up
+                    // foreground transitions that need the session mutex.
+                    drop(session);
                     sync::discard_staging(root);
-                    return Err(error);
+                    return Err(stale.err().unwrap_or_else(|| "Sync cancelled".into()));
                 }
             };
+            reset.armed = false;
+            session.active = None;
             session.pending = Some(Pending {
                 epoch,
                 root: root.into(),
@@ -304,7 +311,17 @@ fn dispatch_inner(v: Value) -> Result<Value, String> {
             if pending.epoch != epoch || pending.root != root || pending.device != device {
                 return Err("Stale sync result".into());
             }
+            // Retain exclusive ownership of staging while releasing SESSION.
+            // A UI cancellation must never wait for DATA_LOCK or EPUB validation.
+            let cancel = Arc::new(AtomicBool::new(false));
+            session.active = Some(cancel.clone());
+            drop(session);
+            let _reset = ActiveReset {
+                cancel: cancel.clone(),
+                armed: true,
+            };
             sync::apply(
+                &cancel,
                 root,
                 device,
                 pending.result,
@@ -391,49 +408,9 @@ fn dispatch_inner(v: Value) -> Result<Value, String> {
                     target
                         .sync_all()
                         .map_err(|_| "Cannot copy EPUB into library storage")?;
-                    let parsed = EpubBook::open_cached(
-                        &scratch.0,
-                        &PathBuf::from(root).join(".cache/chapter-index"),
-                    )?;
-                    if parsed.chapters.is_empty() {
-                        return Err("EPUB has no readable chapters".into());
-                    }
-                    let hash =
-                        EpubBook::file_hash(scratch.0.to_str().ok_or("Invalid import path")?)?;
-                    let mut lib = Library::load_from(root)?;
-                    if let Some(existing) = lib
-                        .books
-                        .iter()
-                        .find(|b| EpubBook::file_hash(&b.path).ok().as_ref() == Some(&hash))
-                    {
-                        return Ok(entry_value(root, existing));
-                    }
-                    let before = lib.clone();
-                    let e = lib.add_or_update(
-                        root,
-                        parsed.title.clone(),
-                        scratch.0.to_string_lossy().into_owned(),
-                        0,
-                        None,
-                    )?;
-                    if !PathBuf::from(&e.path).starts_with(PathBuf::from(root).join("books"))
-                        || EpubBook::file_hash(&e.path).ok().as_ref() != Some(&hash)
-                    {
-                        before.save_to(root)?;
-                        let _ = std::fs::remove_file(
-                            PathBuf::from(root)
-                                .join("books")
-                                .join(format!("{}.epub", e.id)),
-                        );
-                        let _ = std::fs::remove_file(
-                            PathBuf::from(root)
-                                .join("books")
-                                .join(format!("{}.json", e.id)),
-                        );
-                        return Err("Cannot copy EPUB into library storage".into());
-                    }
-                    // Release the temporary archive handle before its owner unlinks it.
-                    parsed.relocate_source(std::path::Path::new(&e.path))?;
+                    drop(target);
+                    let (e, parsed) =
+                        Library::load_from(root)?.import_epub(root, &scratch.0, None, 0, None)?;
                     // Validation already parsed these exact, hash-checked bytes.
                     // Opening the newly imported book must not parse it again.
                     *BOOK.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -510,60 +487,21 @@ fn dispatch_inner(v: Value) -> Result<Value, String> {
                         number(&v, "block")?,
                         number(&v, "char_offset")?,
                     );
-                    validate_position(&b, chapter, block, offset)?;
-                    let title = Some(b.chapters[chapter].title.clone());
-                    let mut journal = SyncJournal::load(root, device);
-                    journal.seed_entry(root, &e);
-                    let book_hash = Library::load_book_config(root, &e.id)?
-                        .and_then(|config| config.file_hash)
-                        .map(Ok)
-                        .unwrap_or_else(|| EpubBook::file_hash(&e.path))?;
-                    let progress = ProgressEntry {
-                        book_hash: book_hash.clone(),
-                        title: e.title.clone(),
+                    let location = ReaderLocation {
                         chapter,
                         block,
                         char_offset: offset,
-                        chapter_title: title.clone(),
-                        timestamp: reader_core::now_secs(),
                     };
-                    let changed = (e.last_chapter, e.last_block, e.last_char_offset)
-                        != (chapter, block, offset);
-                    let accepted = if let Some(edited_at) = v["edited_at"].as_u64() {
-                        journal.record_at(progress, edited_at)
-                    } else {
-                        journal.record(progress)
-                    };
-                    if changed && !accepted {
-                        return Ok(entry_value(root, &e));
-                    }
-                    let mut lib = Library::load_from(root)?;
-                    if changed {
-                        let record = reader_core::cloud_progress::VersionedProgress {
-                            progress: journal.own.progress[&book_hash].clone(),
-                            version: journal.own.progress_version(&book_hash),
-                        };
-                        if !lib.apply_versioned_position(root, &e.path, &record)? {
-                            return Ok(entry_value(root, &e));
-                        }
-                    } else {
-                        lib.apply_position(root, &e.path, chapter, title.clone(), block, offset)?;
-                    }
+                    location.validate(&b)?;
+                    reader_core::cloud_progress::commit_local(
+                        root,
+                        device,
+                        &e.path,
+                        location,
+                        Some(b.chapters[chapter].title.clone()),
+                        v["edited_at"].as_u64(),
+                    )?;
                     let saved = entry(root, &e.id)?;
-                    let config = Library::read_book_config(root, &e.id)
-                        .ok_or("Cannot save reading position")?;
-                    if (saved.last_chapter, saved.last_block, saved.last_char_offset)
-                        != (chapter, block, offset)
-                        || (
-                            config.last_chapter,
-                            config.last_block,
-                            config.last_char_offset,
-                        ) != (chapter, block, offset)
-                    {
-                        return Err("Cannot save reading position".into());
-                    }
-                    journal.capture_recent(root);
-                    journal.save(root)?;
                     Ok(entry_value(root, &saved))
                 }
                 _ => Err("Unknown core operation".into()),
@@ -619,12 +557,13 @@ pub extern "C" fn reader_ios_epoch() -> u64 {
 pub extern "C" fn reader_ios_cancel_sync() {
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     session.epoch = session.epoch.wrapping_add(1);
-    if let Some(pending) = session.pending.take() {
-        sync::discard_staging(&pending.root);
-    }
+    // The next sync cleans abandoned staging on its worker, before downloading.
+    let pending = session.pending.take();
     if let Some(cancel) = &session.active {
         cancel.store(true, Ordering::SeqCst);
     }
+    drop(session);
+    drop(pending);
 }
 
 #[cfg(test)]
@@ -831,7 +770,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .find_map(|(b, block)| match block {
-                        ContentBlock::Paragraph { spans, .. }
+                        reader_core::epub::ContentBlock::Paragraph { spans, .. }
                             if spans.iter().any(|s| s.text.contains('😀')) =>
                         {
                             Some((c, b))

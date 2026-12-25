@@ -31,6 +31,7 @@ final class ReaderQuickMenuCoordinator: NSObject {
         ])
         return UIMenu(children: [
             primary,
+            action(L("floating.title"), "pip") { $0.floating() },
             action(L("annotations.title"), "bookmark") { $0.annotations() },
             action(parent.night ? L("toolbar.light_mode") : L("toolbar.dark_mode"), parent.night ? "sun.max" : "moon") { $0.dayNight() },
             action(L("settings.appearance_title"), "textformat.size") { $0.settings() },

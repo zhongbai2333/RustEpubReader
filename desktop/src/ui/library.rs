@@ -955,9 +955,9 @@ impl ReaderApp {
                                 .filter(|e| self.library_selected.contains(&e.id))
                                 .map(|e| e.path.clone())
                                 .collect();
-                            if let Err(error) = reader_core::library::archive::ArchiveStore::archive(&self.data_dir,&mut self.library,&paths) { self.error_msg=Some(error); }
-                            for path in paths { self.cover_textures.remove(&path); }
-                            self.library_selected.clear();
+                            if self.archive_books(&paths) {
+                                self.library_selected.clear();
+                            }
                             self.library_confirm_delete = false;
                         }
                         if ui.button(self.i18n.t("settings.cancel")).clicked() {
@@ -974,19 +974,7 @@ impl ReaderApp {
         }
         if let Some(path) = action_remove_path {
             self.push_feedback_log(format!("[Library] remove book: {}", path));
-            self.cover_textures.remove(&path);
-            if let Err(error) = reader_core::library::archive::ArchiveStore::archive(
-                &self.data_dir,
-                &mut self.library,
-                std::slice::from_ref(&path),
-            ) {
-                self.error_msg = Some(error);
-            }
-            if self.book_path.as_deref() == Some(path.as_str()) {
-                self.book_path = None;
-                self.current_book_hash = None;
-                self.last_synced_chapter = None;
-            }
+            self.archive_books(&[path]);
         } else if let Some((path, chapter)) = action_open_path {
             self.open_book_from_path(&path, Some(chapter));
         }
@@ -1022,6 +1010,34 @@ impl ReaderApp {
 }
 
 impl ReaderApp {
+    fn archive_books(&mut self, paths: &[String]) -> bool {
+        let active = self.book_path.as_ref().is_some_and(|p| paths.contains(p));
+        if active {
+            if let Err(error) = self.flush_reading_position() {
+                self.error_msg = Some(error);
+                return false;
+            }
+        }
+        if let Err(error) = reader_core::library::archive::ArchiveStore::archive(
+            &self.data_dir,
+            &mut self.library,
+            paths,
+        ) {
+            self.error_msg = Some(error);
+            return false;
+        }
+        for path in paths {
+            self.cover_textures.remove(path);
+        }
+        if active {
+            self.book_path = None;
+            self.current_book_hash = None;
+            self.last_synced = None;
+            self.reader_navigation = Default::default();
+        }
+        true
+    }
+
     fn render_archive_window(&mut self, ctx: &egui::Context) {
         if self.library_show_archive {
             let result = reader_core::library::archive::ArchiveStore::load(&self.data_dir);

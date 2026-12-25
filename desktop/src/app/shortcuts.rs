@@ -83,7 +83,7 @@ mod tests {
         app.book = Some(
             reader_core::epub::EpubBook::open_lazy(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../ios/Tests/fixtures/native-reading-modes.epub"
+                "/../core/tests/fixtures/native-reading-modes.epub"
             ))
             .unwrap(),
         );

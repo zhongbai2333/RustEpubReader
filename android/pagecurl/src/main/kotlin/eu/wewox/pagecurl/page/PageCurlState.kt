@@ -183,7 +183,9 @@ public class PageCurlState(
      * @param value The page to snap to.
      */
     public suspend fun snapTo(value: Int) {
-        current = value.coerceIn(0, max - 1)
+        // A background reader can restore its position before BoxWithConstraints
+        // runs setup(). Keep the requested page until setup knows the upper bound.
+        current = if (max > 0) value.coerceIn(0, max - 1) else value.coerceAtLeast(0)
         internalState?.reset()
     }
 

@@ -26,12 +26,12 @@ actor MacBERTEngine {
         environment = env; session = loaded; vocab = words
         ids = Dictionary(words.enumerated().map { ($1, Int64($0)) }, uniquingKeysWith: { first, _ in first })
     }
-    func check(_ blocks: [(Int, String)], threshold: Float) throws -> [SpellingSuggestion] {
+    func check(_ blocks: [BookTextFragment], threshold: Float) throws -> [SpellingSuggestion] {
         guard let session else { return [] }
         var suggestions: [SpellingSuggestion] = []
-        for (block, text) in blocks {
+        for fragment in blocks {
             try Task.checkCancellation()
-            let scalars = Array(text.unicodeScalars)
+            let scalars = Array(fragment.text.unicodeScalars)
             // Keep all scalar offsets, including whitespace and non-BMP characters.
             for begin in stride(from: 0, to: scalars.count, by: 126) {
                 try Task.checkCancellation()
@@ -71,7 +71,7 @@ actor MacBERTEngine {
                     let corrected = vocab[best]
                     guard predicted >= threshold, predicted-old >= 0.30, corrected.unicodeScalars.count == 1, let scalar = corrected.unicodeScalars.first, Self.cjk(scalar.value), !Self.confused.contains(where: { $0.contains(original) && $0.contains(corrected) }) else { continue }
                     if offset > 0 && scalars[offset-1] == scalar || offset+1 < scalars.count && scalars[offset+1] == scalar { continue }
-                    suggestions.append(.init(block: block, offset: offset, original: original, corrected: corrected, confidence: predicted))
+                    suggestions.append(.init(block: fragment.block, offset: fragment.offset + offset, original: original, corrected: corrected, confidence: predicted))
                 }
             }
         }
@@ -137,7 +137,7 @@ actor MacBERTEngine {
     func check(chapter: BookChapter) {
         guard ready && !busy else { return }; busy = true; error = nil
         let intent = UUID(); generation = intent; let level = Float(threshold)
-        let blocks = chapter.blocks.filter { $0.type == "Paragraph" || $0.type == "Heading" }.map { ($0.core_block ?? 0, ($0.spans ?? []).map(\.text).joined()) }
+        let blocks = chapter.textFragments
         operation = Task {
             do { let result = try await engine.check(blocks, threshold: level); if generation == intent && !Task.isCancelled { suggestions = result } }
             catch { if generation == intent && !Task.isCancelled { self.error = L("common.error_model_load_failed") } }

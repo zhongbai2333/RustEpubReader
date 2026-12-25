@@ -1,6 +1,8 @@
 //! Offline export; only chapters referenced by an annotation are requested.
 use super::*;
-use crate::epub::{Chapter, ContentBlock, EpubBook};
+#[cfg(test)]
+use crate::epub::ContentBlock;
+use crate::epub::{Chapter, EpubBook};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -24,15 +26,6 @@ fn escape(text: &str) -> String {
 fn header(text: &str) -> String {
     escape(&text.replace(['\n', '\r'], " "))
 }
-fn text(block: &ContentBlock) -> String {
-    match block {
-        ContentBlock::Paragraph { spans, .. } | ContentBlock::Heading { spans, .. } => {
-            spans.iter().map(|s| s.text.as_str()).collect()
-        }
-        ContentBlock::Image { alt, .. } => alt.clone().unwrap_or_default(),
-        _ => String::new(),
-    }
-}
 fn excerpt(chapter: &Chapter, highlight: &Highlight) -> Result<String, String> {
     if highlight.start_block > highlight.end_block || highlight.end_block >= chapter.blocks.len() {
         return Err("Highlight is outside the exported chapter".into());
@@ -41,7 +34,7 @@ fn excerpt(chapter: &Chapter, highlight: &Highlight) -> Result<String, String> {
     let blocks = &chapter.blocks[highlight.start_block..=highlight.end_block];
     for (offset, block) in blocks.iter().enumerate() {
         let index = highlight.start_block + offset;
-        let text = text(block);
+        let text = block.annotation_text();
         let count = text.chars().count();
         let start = if index == highlight.start_block {
             highlight.start_offset

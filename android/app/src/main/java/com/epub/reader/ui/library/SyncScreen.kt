@@ -25,12 +25,13 @@ import com.zhongbai233.epub.reader.viewmodel.ReaderViewModel
 fun SyncScreen(vm: ReaderViewModel, onLibrary: () -> Unit = {}, onBack: (() -> Unit)? = null, onSearch: () -> Unit = {}) {
     var tab by rememberSaveable { mutableStateOf(0) }
     val uriHandler = LocalUriHandler.current
+    val nearby = vm.nearby
     val githubScroll = rememberScrollState()
     val nearbyScroll = androidx.compose.foundation.lazy.rememberLazyListState()
     LaunchedEffect(tab) {
         if (tab == 1) {
-            if (!vm.sharingServerRunning && vm.sharingPin.isEmpty()) vm.generatePin()
-            vm.loadPairedDevices()
+            if (!nearby.serverRunning && nearby.pin.isEmpty()) nearby.generatePin()
+            nearby.discovery.reloadPaired()
         }
     }
     Scaffold(
@@ -70,32 +71,32 @@ fun SyncScreen(vm: ReaderViewModel, onLibrary: () -> Unit = {}, onBack: (() -> U
                 }
             }
             if (tab == 0) Column(Modifier.weight(1f).verticalScroll(githubScroll).padding(contentPadding), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                GithubAccountContent(vm, embedded = true)
+                GithubAccountContent(vm.github, embedded = true)
             }
             else {
                     SharingContent(
                         listState = nearbyScroll,
                         contentPadding = contentPadding,
-                        serverRunning = vm.sharingServerRunning,
-                        serverAddr = vm.sharingServerAddr,
-                        pin = vm.sharingPin,
-                        connectAddr = vm.connectAddrInput,
-                        connectPin = vm.connectPinInput,
-                        sharingStatus = vm.sharingStatus,
+                        serverRunning = nearby.serverRunning,
+                        serverAddr = nearby.serverAddr,
+                        pin = nearby.pin,
+                        connectAddr = nearby.connectAddr,
+                        connectPin = nearby.connectPin,
+                        sharingStatus = nearby.status,
                         autoStartSharing = vm.autoStartSharing,
-                        pairedDevices = vm.pairedDevices,
-                        discoveredPeers = vm.discoveredPeers,
-                        onPinChange = { vm.sharingPin = it },
-                        onConnectAddrChange = { vm.connectAddrInput = it },
-                        onConnectPinChange = { vm.connectPinInput = it },
+                        pairedDevices = nearby.discovery.paired,
+                        discoveredPeers = nearby.discovery.peers,
+                        onPinChange = { nearby.pin = it },
+                        onConnectAddrChange = { nearby.connectAddr = it },
+                        onConnectPinChange = { nearby.connectPin = it },
                         onAutoStartChange = { vm.updateAutoStartSharing(it) },
-                        onStartServer = { vm.startSharingServer() },
-                        onStopServer = { vm.stopSharingServer() },
-                        onManualSync = { vm.manualSync() },
-                        onConnectToPeer = { addr, pin, id -> vm.connectToPeer(addr, pin, id) },
-                        onStartDiscovery = { vm.startDiscovery() },
-                        onRefreshPeers = { vm.refreshDiscoveredPeers() },
-                        onRemovePaired = { vm.removePairedDevice(it) },
+                        onStartServer = { nearby.startServer() },
+                        onStopServer = { nearby.stopServer() },
+                        onManualSync = { nearby.manualSync() },
+                        onConnectToPeer = { addr, pin, id -> nearby.connect(addr, pin, id) },
+                        onStartDiscovery = { nearby.discovery.start() },
+                        onRefreshPeers = { nearby.discovery.refresh() },
+                        onRemovePaired = { nearby.discovery.remove(it) },
                         onOpenGithubFeedback = {
                             uriHandler.openUri(
                                 "https://github.com/zhongbai2333/RustEpubReader/issues/new/choose"

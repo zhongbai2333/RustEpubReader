@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import MediaPlayer
 
 // Only value descriptors cross the worker boundary. Querying the system voice
 // service may block on a cold device; it must never run while constructing a reader.
@@ -53,7 +54,58 @@ enum SpeechState: Equatable { case idle, preparing, playing, paused, finished, f
 enum SpeechSource: String { case online, system }
 
 @MainActor final class ReadingSpeech: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var state = SpeechState.idle
+    @Published private(set) var state = SpeechState.idle {
+        didSet { updateRemoteControls() }
+    }
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private var preparationTask = UIBackgroundTaskIdentifier.invalid
+
+    private func endPreparation() {
+        if preparationTask != .invalid {
+            UIApplication.shared.endBackgroundTask(preparationTask)
+            preparationTask = .invalid
+        }
+    }
+
+    private func updateRemoteControls() {
+        let center = MPRemoteCommandCenter.shared()
+        guard state == .preparing || state == .playing || state == .paused else {
+            if !remoteTargets.isEmpty {
+                for (command, token) in remoteTargets { command.removeTarget(token) }
+                remoteTargets.removeAll()
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
+            return
+        }
+        if remoteTargets.isEmpty {
+            func bind(_ command: MPRemoteCommand, _ action: @escaping @MainActor (ReadingSpeech) -> Void) {
+                let token = command.addTarget { [weak self] _ in
+                    Task { @MainActor in
+                        if let self, !self.remoteTargets.isEmpty { action(self) }
+                    }
+                    return .success
+                }
+                remoteTargets.append((command, token))
+            }
+            bind(center.playCommand) { $0.resume() }
+            bind(center.pauseCommand) { $0.pause() }
+            bind(center.togglePlayPauseCommand) { $0.state == .paused ? $0.resume() : $0.pause() }
+            bind(center.previousTrackCommand) { $0.previous() }
+            bind(center.nextTrackCommand) { $0.next() }
+            bind(center.stopCommand) { $0.stop() }
+        }
+        center.previousTrackCommand.isEnabled = canPrevious
+        center.nextTrackCommand.isEnabled = canNext
+        var info: [String: Any] = [MPMediaItemPropertyTitle: chapterTitle,
+            MPMediaItemPropertyAlbumTitle: book.title,
+            MPNowPlayingInfoPropertyPlaybackRate: state == .playing ? 1.0 : 0.0]
+        if let player {
+            info[MPMediaItemPropertyPlaybackDuration] = player.duration
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     @Published private(set) var highlight: SpeechHighlight?
     @Published private(set) var index = 0
     @Published private(set) var source: SpeechSource
@@ -161,26 +213,49 @@ enum SpeechSource: String { case online, system }
         units=makeUnits(indices:book.loadsChapters ? speechChapter.map {[$0]} ?? [] : Array(book.chapters.indices),corrections:corrections)
         if active, let restore { start(at: restore, remainPaused: wasPaused) }
     }
-    private func makeUnits(indices:[Int],corrections:[ReaderCorrection]) -> [SpeechTextUnit] {
-        let sources = indices.flatMap { chapter -> [SpeechSourceBlock] in
-            let content:BookChapter
-            do {content=try book.chapter(at:chapter)} catch {chapterFailure=error;return []}
-            return content.blocks.enumerated().compactMap { index, block -> SpeechSourceBlock? in
-                guard block.type == "Paragraph" || block.type == "Heading" else { return nil }
-                var scalars = Array((block.spans ?? []).map(\.text).joined().unicodeScalars)
-                let blockIndex = block.core_block ?? index, base = block.core_char_offset ?? 0
-                for correction in corrections where correction.chapter == chapter && correction.block_idx == blockIndex && correction.status == "accepted" {
-                    let offset = correction.char_offset - base
-                    let old = Array(correction.original.unicodeScalars), replacement = Array(correction.corrected.unicodeScalars)
-                    if old.count == replacement.count && offset >= 0 && offset + old.count <= scalars.count && Array(scalars[offset..<(offset + old.count)]) == old {
-                        scalars.replaceSubrange(offset..<(offset + old.count), with: replacement)
-                    }
+    private func speechSources(for content: BookChapter, chapter: Int,
+                               corrections: [ReaderCorrection]) -> [SpeechSourceBlock] {
+        let accepted = Dictionary(grouping: corrections.filter {
+            $0.chapter == chapter && $0.status == "accepted"
+        }, by: \.block_idx)
+        return content.textFragments.map { fragment in
+            let anchor = ReadingAnchor(chapter: chapter, block: fragment.block, charOffset: fragment.offset)
+            guard let edits = accepted[fragment.block] else { return .init(text: fragment.text, anchor: anchor) }
+            var scalars = Array(fragment.text.unicodeScalars)
+            for correction in edits {
+                let offset = correction.char_offset - fragment.offset
+                let old = correction.original.unicodeScalars
+                let replacement = correction.corrected.unicodeScalars
+                guard offset >= 0, offset <= scalars.count, old.count <= scalars.count - offset,
+                      old.count == replacement.count else { continue }
+                let range = offset..<(offset + old.count)
+                if scalars[range].elementsEqual(old) {
+                    scalars.replaceSubrange(range, with: replacement)
                 }
-                return .init(text: String(String.UnicodeScalarView(scalars)), anchor: .init(chapter: chapter, block: blockIndex, charOffset: base))
+            }
+            return .init(text: String(String.UnicodeScalarView(scalars)), anchor: anchor)
+        }
+    }
+
+    // Previewing a chapter should never change the active speech session's load error.
+    func floatingUnits(chapter: Int, content: BookChapter) -> [SpeechTextUnit] {
+        let sources = speechSources(for: content, chapter: chapter, corrections: chapterCorrections)
+        return SpeechText.units(sources, from: .init(chapter: 0))
+    }
+
+    private func makeUnits(indices: [Int], corrections: [ReaderCorrection]) -> [SpeechTextUnit] {
+        let sources = indices.flatMap { chapter -> [SpeechSourceBlock] in
+            do {
+                let content = try book.chapter(at: chapter)
+                return speechSources(for: content, chapter: chapter, corrections: corrections)
+            } catch {
+                chapterFailure = error
+                return []
             }
         }
-        return SpeechText.units(sources,from:.init(chapter:0))
+        return SpeechText.units(sources, from: .init(chapter: 0))
     }
+
     private func prepareChapter(_ chapter:Int, direction:Int = 1) {
         guard book.loadsChapters else {return}
         chapterFailure=nil
@@ -234,6 +309,10 @@ enum SpeechSource: String { case online, system }
     func resume() {
         guard state == .paused else { return }
         paused = false
+        if player != nil {
+            do { try AVAudioSession.sharedInstance().setActive(true) }
+            catch { fail(error); return }
+        }
         if let player { if player.play() { state = .playing } else { fail(SpeechServiceError.noAudio) } }
         else { state = .preparing }
     }
@@ -274,6 +353,7 @@ enum SpeechSource: String { case online, system }
         following = follow
     }
     private func cancel() {
+        endPreparation()
         generation += 1
         load?.cancel(); load = nil
         prefetch?.cancel(); prefetch = nil; prefetchIndex = nil
@@ -300,11 +380,20 @@ enum SpeechSource: String { case online, system }
         let unit = units[target]
         utteranceUnit = anchor.flatMap { SpeechText.units([.init(text: unit.text, anchor: unit.anchor)], from: $0).first } ?? unit
         guard let spoken = utteranceUnit else { return }
-        state = paused ? .paused : .preparing
         highlight = .init(start: spoken.anchor, end: spoken.end)
+        state = paused ? .paused : .preparing
         let token = generation, selectedSource = source, voice = source == .online ? onlineVoice : systemVoice, speed = rate
+        // Cover the short gap between clips, including the first synthesis
+        // if the user locks the phone immediately after pressing Play.
+        preparationTask = UIApplication.shared.beginBackgroundTask(withName: "Prepare narration") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.endPreparation()
+            }
+        }
         load = Task { [weak self] in
             guard let self else { return }
+            defer { if token == self.generation { self.endPreparation() } }
             do {
                 let result: SpeechAudio
                 if let promoted {
@@ -341,15 +430,30 @@ enum SpeechSource: String { case online, system }
         }
     }
     private func trackProgress(token: Int) {
+        let chunks: [SpeechTextUnit]
+        if audio?.markers.isEmpty == true, let unit = utteranceUnit {
+            chunks = SpeechText.units([.init(text: unit.text, anchor: unit.anchor)], from: unit.anchor, limit: 12)
+        } else {
+            chunks = []
+        }
         progress = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
                 guard let self, token == self.generation else { return }
-                if self.state == .playing, let player = self.player, let unit = self.utteranceUnit,
-                   let marker = self.audio?.markers.last(where: { $0.time <= player.currentTime }) {
+                guard self.state == .playing, let player = self.player, let unit = self.utteranceUnit else { continue }
+                if let marker = self.audio?.markers.last(where: { $0.time <= player.currentTime }) {
                     let next = SpeechHighlight(start: .init(chapter: unit.anchor.chapter, block: unit.anchor.block, charOffset: unit.anchor.charOffset + marker.offset),
                         end: .init(chapter: unit.anchor.chapter, block: unit.anchor.block, charOffset: unit.anchor.charOffset + marker.offset + marker.length))
                     if next != self.highlight { self.highlight = next }
+                } else if self.audio?.markers.isEmpty == true, player.duration > 0 {
+                    // Local synthesis has no word timings. Follow bounded text
+                    // chunks without claiming word-level precision.
+                    let count = unit.text.unicodeScalars.count
+                    let position = min(count - 1, Int(player.currentTime / player.duration * Double(count)))
+                    if let page = chunks.first(where: { $0.end.charOffset > unit.anchor.charOffset + position }) {
+                        let next = SpeechHighlight(start: page.anchor, end: page.end)
+                        if next != self.highlight { self.highlight = next }
+                    }
                 }
             }
         }

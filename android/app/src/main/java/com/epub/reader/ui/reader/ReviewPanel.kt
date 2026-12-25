@@ -16,16 +16,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhongbai233.epub.reader.i18n.I18n
 import com.zhongbai233.epub.reader.model.ContentBlock
+import com.zhongbai233.epub.reader.model.ReviewCard
 import com.zhongbai233.epub.reader.ui.theme.ReaderGeometry
-
-/** Parsed review card data */
-private data class ReviewCard(
-    val index: Int,
-    val content: String,
-    val author: String,
-    val timestamp: String,
-    val likes: Int,
-)
 
 /** Format Unix timestamp to readable date string */
 private fun formatTimestamp(raw: String): String {
@@ -36,65 +28,6 @@ private fun formatTimestamp(raw: String): String {
     } catch (_: Exception) {
         raw
     }
-}
-
-/**
- * Try to parse a review paragraph into structured card data. Expected format: "1. 【内容】 作者：xxx |
- * 时间：xxx | 赞：52"
- */
-private fun parseReviewCard(text: String): ReviewCard? {
-    val trimmed = text.trim()
-
-    // Extract index: "1. ..."
-    val dotPos = trimmed.indexOf('.')
-    if (dotPos <= 0) return null
-    val index = trimmed.substring(0, dotPos).trim().toIntOrNull() ?: return null
-    val rest = trimmed.substring(dotPos + 1).trim()
-
-    // Parse from the end to avoid | inside review content causing offset
-    // Step 1: find "赞：xx" at the end
-    val likesDelims = listOf(" | 赞：", " | 赞:", " ｜ 赞：", " ｜ 赞:", "|赞：", "|赞:", "｜赞：", "｜赞:")
-    var likesPart: String? = null
-    var beforeLikes: String? = null
-    for (delim in likesDelims) {
-        val pos = rest.lastIndexOf(delim)
-        if (pos >= 0) {
-            likesPart = rest.substring(pos + delim.length).trim()
-            beforeLikes = rest.substring(0, pos)
-            break
-        }
-    }
-    if (likesPart == null) return null
-    val likes = likesPart.toIntOrNull() ?: return null
-
-    // Step 2: find "时间：xxx" before likes
-    val timeDelims = listOf(" | 时间：", " | 时间:", " ｜ 时间：", " ｜ 时间:", "|时间：", "|时间:", "｜时间：", "｜时间:")
-    var timestampRaw: String? = null
-    var contentAuthorPart: String? = null
-    for (delim in timeDelims) {
-        val pos = beforeLikes!!.lastIndexOf(delim)
-        if (pos >= 0) {
-            timestampRaw = beforeLikes.substring(pos + delim.length).trim()
-            contentAuthorPart = beforeLikes.substring(0, pos)
-            break
-        }
-    }
-    if (timestampRaw == null) return null
-    val timestamp = formatTimestamp(timestampRaw)
-
-    // Step 3: split content and author from the remaining part
-    val authorFull = "作者："
-    val authorAscii = "作者:"
-    val authorPos =
-        contentAuthorPart!!.lastIndexOf(authorFull).takeIf { it >= 0 }
-            ?: contentAuthorPart.lastIndexOf(authorAscii).takeIf { it >= 0 }
-            ?: return null
-    val authorMarkerLen =
-        if (contentAuthorPart.contains(authorFull)) authorFull.length else authorAscii.length
-    val content = contentAuthorPart.substring(0, authorPos).trim()
-    val author = contentAuthorPart.substring(authorPos + authorMarkerLen).trim()
-
-    return ReviewCard(index, content, author, timestamp, likes)
 }
 
 /** 段评面板 — 底部弹层展示段评内容 */
@@ -224,7 +157,7 @@ fun ReviewPanel(
                         is ContentBlock.Paragraph -> {
                             val text = block.spans.joinToString("") { it.text }
                             if (text.isNotBlank()) {
-                                val card = parseReviewCard(text)
+                                val card = block.review
                                 if (card != null) {
                                     ReviewCardItem(card = card, fontSize = fontSize)
                                 } else {
@@ -291,7 +224,7 @@ private fun ReviewCardItem(card: ReviewCard, fontSize: Float) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = I18n.tf("common.review_likes", (card.timestamp).toString(), (card.likes).toString()),
+                    text = I18n.tf("common.review_likes", formatTimestamp(card.timestamp), card.likes.toString()),
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 )

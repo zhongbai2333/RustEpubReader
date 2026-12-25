@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -95,6 +96,7 @@ internal fun ReaderBottomBar(
     onToggleToc: () -> Unit,
     onShowAnnotations: () -> Unit,
     onToggleTts: () -> Unit,
+    onFloating: () -> Unit,
     onOpenCorrection: () -> Unit,
     onToggleSearch: () -> Unit,
     onShowStatistics: () -> Unit,
@@ -128,6 +130,7 @@ internal fun ReaderBottomBar(
                         ReaderMenuTile(Modifier.weight(1f), Icons.AutoMirrored.Filled.VolumeUp, I18n.t("toolbar.tts")) { choose(onToggleTts) }
                     }
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    ReaderMenuRow(Icons.AutoMirrored.Filled.OpenInNew, I18n.t("floating.title")) { choose(onFloating) }
                     ReaderMenuRow(Icons.Default.BookmarkBorder, I18n.t("reader.bookmarks_notes")) { choose(onShowAnnotations) }
                     ReaderMenuRow(if(readerNight) Icons.Default.LightMode else Icons.Default.DarkMode, I18n.t(if(readerNight) "toolbar.light_mode" else "toolbar.dark_mode")) { choose(onToggleDayNight) }
                     ReaderMenuRow(Icons.Default.TextFields, I18n.t("settings.appearance_title")) { choose(onOpenSettings) }

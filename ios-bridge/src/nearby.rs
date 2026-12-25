@@ -4,7 +4,6 @@ use super::DATA_LOCK;
 use reader_core::{cloud_sync::SyncJournal, epub::EpubBook, library::Library, sharing::*};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
     net::{Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{
@@ -59,11 +58,10 @@ fn commit_pairings(
     store: &PeerStore,
     baseline: &PeerStore,
 ) -> Result<(), String> {
-    let session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if session.epoch != epoch {
+    let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !current(epoch) {
         return Err("Nearby sync cancelled".into());
     }
-    let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = std::fs::read(PathBuf::from(root).join("peers.json"))
         .map_err(|_| "Cannot read nearby identity")?;
     let mut live: PeerStore =
@@ -84,7 +82,7 @@ fn identity(root: &str) -> Result<PeerStore, String> {
 }
 struct Snapshot {
     root: PathBuf,
-    known: HashSet<String>,
+    catalog: PeerCatalog,
     store: PeerStore,
 }
 impl Drop for Snapshot {
@@ -108,17 +106,22 @@ fn merge_activity(
     reader_core::reading_activity::import(root, device, &activity)
 }
 fn snapshot(root: &str, device: &str) -> Result<Snapshot, String> {
-    let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = identity(root)?;
-    let library = Library::load_from(root)?;
+    let store = {
+        let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        identity(root)?
+    };
+    stage_snapshot(root, device, store)
+}
+fn stage_snapshot(root: &str, device: &str, mut store: PeerStore) -> Result<Snapshot, String> {
     store.seed_progress(root)?;
+    let catalog = PeerCatalog::snapshot(root)?;
     let stage = PathBuf::from(root)
         .join("pin-staging")
         .join(uuid::Uuid::new_v4().to_string());
-    let mut result = Snapshot {
+    let result = Snapshot {
         root: stage.clone(),
-        known: HashSet::new(),
-        store: store.clone(),
+        catalog,
+        store,
     };
     std::fs::create_dir_all(stage.join("books")).map_err(|_| "Cannot prepare nearby sync")?;
     stage_activity(
@@ -126,24 +129,9 @@ fn snapshot(root: &str, device: &str) -> Result<Snapshot, String> {
         device,
         stage.to_str().ok_or("Invalid nearby storage")?,
     )?;
-    for entry in &library.books {
-        let hash = EpubBook::file_hash(&entry.path)?;
-        result.known.insert(hash.clone());
-        let target = stage.join("books").join(format!("{}.epub", entry.id));
-        // Copy files; snapshots cannot mutate the live reader's files/configuration.
-        std::fs::copy(&entry.path, target).map_err(|_| "Cannot prepare nearby sync")?;
-    }
-    let mut staged = library.clone();
-    for entry in &mut staged.books {
-        entry.path = stage
-            .join("books")
-            .join(format!("{}.epub", entry.id))
-            .to_string_lossy()
-            .into_owned();
-    }
-    staged.save_to(stage.to_str().ok_or("Invalid nearby storage")?)?;
-    store.save(stage.to_str().unwrap());
-    result.store = store;
+    // Only received files live in this temporary library. Outgoing EPUBs
+    // stay in the managed library and are opened on demand by PeerCatalog.
+    result.store.save(stage.to_str().unwrap());
     Ok(result)
 }
 fn apply(
@@ -154,40 +142,46 @@ fn apply(
     store: &PeerStore,
     open_path: &str,
 ) -> Result<Value, String> {
+    // Hash the private transfer snapshot outside the live storage lock.
+    // stop() must also remain responsive while waiting for a GitHub commit.
+    let staged = Library::load_from(snapshot.root.to_str().unwrap())?;
+    let mut incoming = Vec::new();
+    for entry in staged.books {
+        if !current(epoch) {
+            return Err("Nearby sync cancelled".into());
+        }
+        let hash = EpubBook::file_hash(&entry.path)?;
+        if !snapshot.catalog.contains(&hash) {
+            incoming.push((entry.path, hash));
+        }
+    }
+    let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !current(epoch) {
+        return Err("Nearby sync cancelled".into());
+    }
     let current_open = OPEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let open_path = current_open
         .as_ref()
         .filter(|(r, _)| r == root)
         .map(|(_, p)| p.as_str())
         .unwrap_or(open_path);
-    let session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if session.epoch != epoch {
-        return Err("Nearby sync cancelled".into());
-    }
-    let _guard = DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut library = Library::load_from(root)?;
     let mut downloaded = 0;
-    let staged = Library::load_from(snapshot.root.to_str().unwrap())?;
-    for entry in staged.books {
-        let hash = EpubBook::file_hash(&entry.path)?;
-        // Deleted during a transfer must remain deleted.
-        if snapshot.known.contains(&hash)
-            || library
-                .books
-                .iter()
-                .any(|e| EpubBook::file_hash(&e.path).ok().as_ref() == Some(&hash))
-        {
-            continue;
+    for (path, hash) in incoming {
+        if !current(epoch) {
+            return Err("Nearby sync cancelled".into());
         }
-        let parsed = EpubBook::open_lazy(&entry.path)?;
-        if parsed.chapters.is_empty() {
-            return Err("EPUB has no readable chapters".into());
-        }
-        let added = library.add_or_update(root, parsed.title, entry.path.clone(), 0, None)?;
+        // If the same file was imported during transfer, the catalog resolves
+        // the duplicate. Avoid hashing the entire live shelf twice per book.
+        let count = library.books.len();
+        let (added, _) = library.import_epub(root, std::path::Path::new(&path), None, 0, None)?;
         if EpubBook::file_hash(&added.path).ok().as_ref() != Some(&hash) {
             return Err("Cannot save downloaded book".into());
         }
-        downloaded += 1;
+        downloaded += usize::from(library.books.len() > count);
+    }
+    if !current(epoch) {
+        return Err("Nearby sync cancelled".into());
     }
     let mut live = identity(root)?;
     merge_activity(
@@ -201,7 +195,7 @@ fn apply(
     let notices = reader_core::sharing::apply_received_progress(root, store)?;
     for notice in notices {
         if notice.path == open_path {
-            offer = Some(notice.record.progress.clone());
+            offer = Some(notice.record.progress.viewport_notice(&notice.path));
         }
         journal.accept(&notice.record);
     }
@@ -293,16 +287,14 @@ pub fn dispatch(root: &str, device: &str, v: &Value) -> Result<Value, String> {
                                 break;
                             }
                             let stage = snapshot.root.to_string_lossy().into_owned();
-                            let books = snapshot.root.join("books").to_string_lossy().into_owned();
                             let pairing_baseline =
                                 store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let outcome = handle_client(
+                            let outcome = handle_client_with_books(
                                 &mut stream,
                                 &stage,
-                                &books,
                                 &pin,
                                 store.clone(),
-                                &[],
+                                PeerBooks::Catalog(&snapshot.catalog),
                             );
                             let pairing_result = commit_pairings(
                                 &root,
@@ -385,15 +377,14 @@ pub fn dispatch(root: &str, device: &str, v: &Value) -> Result<Value, String> {
             // Authentication is complete even if a later book download fails.
             // Keep its fresh PIN/UUID so retry can use the paired-device path.
             commit_pairings(root, epoch, &snapshot.store, &pairing_baseline)?;
-            auto_sync_session(
+            auto_sync_session_with_books(
                 &mut stream,
                 &key,
                 &mut send,
                 &mut receive,
                 &mut snapshot.store,
                 stage,
-                snapshot.root.join("books").to_str().unwrap(),
-                &[],
+                PeerBooks::Catalog(&snapshot.catalog),
             )?;
             let result = apply(
                 root,
@@ -462,9 +453,7 @@ mod activity_tests {
     #[test]
     fn staged_nearby_activity_uses_logical_identity_and_preserves_live_writes() {
         let live = tempfile::tempdir().unwrap();
-        let stage = tempfile::tempdir().unwrap();
         let root = live.path().to_str().unwrap();
-        let staging = stage.path().to_str().unwrap();
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../core/tests/fixtures/illustrations.epub");
         let mut library = Library::load_from(root).unwrap();
@@ -490,7 +479,20 @@ mod activity_tests {
             false,
         )
         .unwrap();
-        stage_activity(root, "ios-logical", staging).unwrap();
+        let store = PeerStore {
+            device_id: "ios-pairing".into(),
+            ..Default::default()
+        };
+        let snapshot = stage_snapshot(root, "ios-logical", store).unwrap();
+        let staging = snapshot.root.to_str().unwrap();
+        assert!(snapshot
+            .catalog
+            .contains(&EpubBook::file_hash(&entry.path).unwrap()));
+        assert!(std::fs::read_dir(snapshot.root.join("books"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(Library::read_snapshot(staging).unwrap().books.is_empty());
         let wire = reader_core::reading_activity::snapshots(staging, "ios-pairing").unwrap();
         let logical = wire.iter().find(|s| s.device_id == "ios-logical").unwrap();
         let mut remote = logical.clone();

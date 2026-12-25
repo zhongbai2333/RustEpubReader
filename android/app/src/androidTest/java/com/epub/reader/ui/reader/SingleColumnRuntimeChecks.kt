@@ -101,7 +101,7 @@ internal object SingleColumnRuntimeChecks {
             report.put("storage_failure_propagation", true).put("storage_backup_recovery", true)
             prefs.edit().clear().putBoolean("reader.introduction.v1", true).putString("reader_language", "zh_cn").commit()
             val (activity, vm) = start()
-            check(!vm.forceSingleColumn)
+            check(!vm.settings.layout.forceSingleColumn)
             check(context.resources.configuration.screenWidthDp > 600) { "Run on a tablet-sized emulator" }
             val publication = File(context.cacheDir, "columns.epub")
             check(publication.isFile)
@@ -123,22 +123,22 @@ internal object SingleColumnRuntimeChecks {
             Thread.sleep(1800)
             val origin = ReaderLocation(vm.currentChapter, vm.currentBlock, vm.currentCharOffset)
             screenshot("android-auto-columns.png")
-            test.runOnMainSync { vm.updateForceSingleColumn(true) }
+            test.runOnMainSync { vm.settings.updateLayout { copy(forceSingleColumn = true) } }
             Thread.sleep(1200)
-            check(vm.forceSingleColumn && prefs.getBoolean("force_single_column", false))
+            check(vm.settings.layout.forceSingleColumn && prefs.getBoolean("force_single_column", false))
             check(ReaderLocation(vm.currentChapter, vm.currentBlock, vm.currentCharOffset) == origin) { "Column reflow changed reading position" }
             screenshot("android-single-column.png")
             for (mode in listOf("Slide", "Cover", "None", "Realistic")) {
-                test.runOnMainSync { vm.updateReaderPageAnimation(mode) }
+                test.runOnMainSync { vm.settings.updateLayout { copy(pageAnimation = mode) } }
                 Thread.sleep(300)
-                check(vm.forceSingleColumn)
+                check(vm.settings.layout.forceSingleColumn)
             }
-            test.runOnMainSync { vm.updateForceSingleColumn(false) }
+            test.runOnMainSync { vm.settings.updateLayout { copy(forceSingleColumn = false) } }
             check(!prefs.getBoolean("force_single_column", true))
-            test.runOnMainSync { vm.updateForceSingleColumn(true); vm.closeBook(); activity.finish() }
+            test.runOnMainSync { vm.settings.updateLayout { copy(forceSingleColumn = true) }; vm.closeBook(); activity.finish() }
             val (restarted, restored) = start()
-            check(restored.forceSingleColumn) { "Preference did not survive recreation" }
-            test.runOnMainSync { restored.updateForceSingleColumn(false); restarted.finish() }
+            check(restored.settings.layout.forceSingleColumn) { "Preference did not survive recreation" }
+            test.runOnMainSync { restored.settings.updateLayout { copy(forceSingleColumn = false) }; restarted.finish() }
             report.put("passed", true).put("default_auto", true).put("precise_reflow", true)
                 .put("preference_recreation", true).put("auto_restored", true).put("all_page_animations", true)
         } catch (error: Throwable) { report.put("passed", false).put("error", error.stackTraceToString()) }

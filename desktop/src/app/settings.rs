@@ -18,6 +18,8 @@ pub(super) struct AppSettings {
     pub(super) scripts_enabled: bool,
     #[serde(default)]
     pub(super) css_policy: reader_core::epub::native::CssPolicy,
+    #[serde(default, deserialize_with = "optional_appearance_setting")]
+    floating_style: Option<crate::ui::floating::FloatingStyle>,
     pub(super) font_size: f32,
     #[serde(default, deserialize_with = "optional_appearance_setting")]
     pub(super) reader_introduction_seen: Option<bool>,
@@ -144,25 +146,25 @@ impl AppSettings {
     }
 
     pub(super) fn from_app(app: &ReaderApp) -> Self {
-        let (last_book_path, last_chapter) =
-            if let Some((path, chapter, _)) = &app.pending_book_open {
-                (
-                    Some(path.clone()),
-                    app.library
-                        .books
-                        .iter()
-                        .find(|entry| &entry.path == path)
-                        .map(|entry| entry.last_chapter)
-                        .or(*chapter)
-                        .unwrap_or(0),
-                )
-            } else if matches!(app.view, AppView::Reader | AppView::Sync)
-                && !app.book_presentation.is_closing()
-            {
-                (app.book_path.clone(), app.current_chapter)
-            } else {
-                (None, 0)
-            };
+        let (last_book_path, last_chapter) = if let Some(open) = &app.pending_book_open {
+            let path = &open.path;
+            (
+                Some(path.clone()),
+                app.library
+                    .books
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .map(|entry| entry.last_chapter)
+                    .or(open.chapter)
+                    .unwrap_or(0),
+            )
+        } else if matches!(app.view, AppView::Reader | AppView::Sync)
+            && !app.book_presentation.is_closing()
+        {
+            (app.book_path.clone(), app.current_chapter)
+        } else {
+            (None, 0)
+        };
 
         let mut appearance_paints = app.appearance_paints.clone();
         if app.appearance_current_dark {
@@ -177,6 +179,7 @@ impl AppSettings {
             library_sort_title: app.library_sort_title,
             scripts_enabled: app.scripts_enabled,
             css_policy: app.css_policy,
+            floating_style: Some(app.floating_style),
             font_size: app.font_size,
             reader_introduction_seen: Some(app.reader_introduction_seen),
             dark_mode: app.dark_mode,
@@ -232,6 +235,7 @@ impl AppSettings {
     pub(super) fn apply_to_app(&self, app: &mut ReaderApp) {
         app.library_list_mode = self.library_list_mode;
         app.library_sort_title = self.library_sort_title;
+        app.floating_style = self.floating_style.unwrap_or_default();
         app.font_size = self.font_size.clamp(12.0, 40.0);
         app.reader_introduction_seen = self
             .reader_introduction_seen

@@ -43,18 +43,11 @@ pub fn apply_received_progress(
             if config.reading_version().is_some_and(|v| v > record.version) {
                 continue;
             }
-            let changed = (entry.last_chapter, entry.last_block, entry.last_char_offset)
-                != (p.chapter, p.block, p.char_offset);
-            if changed
-                && !crate::epub::EpubBook::open_cached(
-                    &entry.path,
-                    &std::path::Path::new(root).join(".cache/chapter-index"),
-                )
-                .is_ok_and(|book| crate::cloud_progress::validate_position(&book, p))
-            {
-                continue;
-            }
-            if library.apply_versioned_position(root, &entry.path, &record)? {
+            use crate::cloud_progress::IncomingPosition;
+            if matches!(
+                library.apply_incoming(root, &entry.path, &record)?,
+                IncomingPosition::Moved | IncomingPosition::Unchanged
+            ) {
                 committed.push(CommittedProgress {
                     path: entry.path.clone(),
                     record: record.clone(),
@@ -73,7 +66,7 @@ mod tests {
         sharing::{Message, ProgressEntry},
     };
     use std::collections::BTreeMap;
-    const EPUB: &[u8] = include_bytes!("../../../ios/Tests/fixtures/native-reading-modes.epub");
+    const EPUB: &[u8] = include_bytes!("../../tests/fixtures/native-reading-modes.epub");
     const TIME: u64 = 1_700_000_000_123;
     fn record(
         hash: &str,
@@ -172,6 +165,37 @@ mod tests {
         assert!(Library::load_from(root).unwrap().books.is_empty());
     }
     #[test]
+    fn incoming_position_uses_current_catalog_and_rejects_replaced_content() {
+        use crate::cloud_progress::IncomingPosition::*;
+        let (directory, entry, hash) = fixture();
+        let root = directory.path().to_str().unwrap();
+        let mut stale = Library::load_from(root).unwrap();
+        let first = record(&hash, 21, 3, TIME, "phone");
+        let mut live = stale.clone();
+        live.apply_versioned_position(root, &entry.path, &first)
+            .unwrap();
+        assert_eq!(
+            stale.apply_incoming(root, &entry.path, &first).unwrap(),
+            Unchanged
+        );
+        let mut wrong = record(&hash, 0, 0, TIME + 1, "phone");
+        std::fs::write(
+            &entry.path,
+            include_bytes!("../../tests/fixtures/native-typography.epub"),
+        )
+        .unwrap();
+        wrong.progress.block = 0;
+        assert_eq!(
+            stale.apply_incoming(root, &entry.path, &wrong).unwrap(),
+            Invalid
+        );
+        assert_eq!(
+            Library::load_from(root).unwrap().books[0].location(),
+            first.progress.location()
+        );
+    }
+
+    #[test]
     fn invalid_canonical_coordinates_never_publish_or_notify() {
         let (directory, entry, hash) = fixture();
         let root = directory.path().to_str().unwrap();
@@ -249,7 +273,10 @@ mod tests {
     #[cfg(not(feature = "keychain"))]
     #[test]
     fn encrypted_lan_downloads_every_missing_book_in_one_session() {
-        use crate::sharing::{auto_sync_session, connect_to_peer, handle_client};
+        use crate::sharing::{
+            auto_sync_session_with_books, connect_to_peer, handle_client_with_books, PeerBooks,
+            PeerCatalog,
+        };
         use std::sync::{Arc, Mutex};
         let (server_dir, _, _) = fixture();
         let server_root = server_dir.path().to_str().unwrap();
@@ -274,16 +301,17 @@ mod tests {
         let server_id = server.device_id.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let root = server_root.to_owned();
+        let catalog = PeerCatalog::snapshot(server_root).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path().to_str().unwrap().to_owned();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            handle_client(
+            handle_client_with_books(
                 &mut stream,
                 &root,
-                &format!("{root}/books"),
                 "1234",
                 Arc::new(Mutex::new(server)),
-                &[],
+                PeerBooks::Catalog(&catalog),
             )
         });
         let mut client = PeerStore::load(client_root);
@@ -295,15 +323,14 @@ mod tests {
             Some("1234"),
         )
         .unwrap();
-        let result = auto_sync_session(
+        let result = auto_sync_session_with_books(
             &mut stream,
             &key,
             &mut sent,
             &mut received,
             &mut client,
             client_root,
-            client_dir.path().join("books").to_str().unwrap(),
-            &[],
+            PeerBooks::Catalog(&PeerCatalog::snapshot(client_root).unwrap()),
         );
         drop(stream);
         worker.join().unwrap().unwrap();
@@ -315,6 +342,10 @@ mod tests {
             .map(|book| crate::epub::EpubBook::file_hash(&book.path).unwrap())
             .collect();
         assert_eq!(downloaded, expected);
+        assert!(Library::read_snapshot(stage.path().to_str().unwrap())
+            .unwrap()
+            .books
+            .is_empty());
     }
     #[cfg(not(feature = "keychain"))]
     #[test]

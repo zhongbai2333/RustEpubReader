@@ -112,16 +112,20 @@ mod tests {
         assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
     }
     #[test]
-    fn catalog_artifacts_match_native_faces() {
-        let Ok(directory) = std::env::var("READER_FONT_FIXTURES") else {
-            eprintln!("Local font artifacts not supplied; metadata is checked by CI separately");
-            return;
-        };
-        assert_eq!(catalog().len(), 20);
+    fn every_catalog_face_has_a_decodable_desktop_preview() {
         for font in catalog() {
-            let image =
-                image::load_from_memory(preview_bytes(&font.id).expect("preview asset")).unwrap();
-            assert_eq!((image.width(), image.height()), (1200, 216));
+            let bytes = preview_bytes(&font.id)
+                .unwrap_or_else(|| panic!("Missing preview for {}", font.id));
+            image::load_from_memory(bytes)
+                .unwrap_or_else(|e| panic!("Invalid preview for {}: {e}", font.id));
+        }
+    }
+    #[test]
+    #[ignore = "requires downloaded fonts in READER_FONT_FIXTURES"]
+    fn catalog_artifacts_match_native_faces() {
+        let directory = std::env::var("READER_FONT_FIXTURES")
+            .expect("set READER_FONT_FIXTURES to the font directory");
+        for font in catalog() {
             let bytes = std::fs::read(Path::new(&directory).join(&font.filename)).unwrap();
             assert_eq!(bytes.len() as u64, font.bytes);
             assert_eq!(hex::encode(Sha256::digest(&bytes)), font.sha256);

@@ -4,7 +4,8 @@ import android.content.Context
 import com.zhongbai233.epub.reader.RustBridge
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
-import java.io.File
+import kotlinx.coroutines.Dispatchers
+import org.json.JSONObject
 
 /**
  * Android 端书库管理器（Rust 驱动版）
@@ -17,10 +18,23 @@ class Library(private val context: Context, loadImmediately: Boolean = true) {
     private val dataDir: String
         get() = context.filesDir.absolutePath
 
-    var classification = BookClassification(); private set
+    companion object {
+        // One FIFO for local writes, sync application and shelf reads, including
+        // across activity recreation. Never put network work on this dispatcher.
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        internal val disk = Dispatchers.IO.limitedParallelism(1)
+    }
 
-    var books: MutableList<BookEntry> = mutableListOf()
+    internal data class Shelf(
+        val books: List<BookEntry> = emptyList(),
+        val classification: BookClassification = BookClassification(),
+        val archive: List<JSONObject> = emptyList(),
+        val archiveError: String? = null,
+    )
+
+    @Volatile internal var shelf = Shelf()
         private set
+    val books get() = shelf.books
 
     init {
         if (loadImmediately) load()
@@ -31,23 +45,27 @@ class Library(private val context: Context, loadImmediately: Boolean = true) {
     private fun load() {
         val payload = checkNotNull(RustBridge.loadLibrary(dataDir)) { "Unable to read library" }
         // Parse before publishing: failed loads retain the currently displayed shelf.
-        val loaded = json.decodeFromString<List<BookEntry>>(payload).toMutableList()
+        val loaded = json.decodeFromString<List<BookEntry>>(payload).sortedByDescending { it.lastOpened }
         val reply = org.json.JSONObject(RustBridge.bookCategories(dataDir, "{}") ?: error("Missing categories"))
         check(reply.getBoolean("ok")) { reply.optString("error") }
-        classification = BookClassification.parse(reply.getJSONObject("result"))
-        books = loaded
+        val archive = runCatching {
+            val response = JSONObject(RustBridge.bookArchive(dataDir, "{}") ?: error("Missing archive"))
+            check(response.getBoolean("ok")) { response.optString("error") }
+            val values = response.getJSONArray("result")
+            List(values.length()) { values.getJSONObject(it) }
+        }
+        shelf = Shelf(
+            loaded, BookClassification.parse(reply.getJSONObject("result")),
+            archive.getOrDefault(shelf.archive), archive.exceptionOrNull()?.message,
+        )
     }
 
-    /** Rust core 已在每次变更后持久化，保留此函数用于兼容旧调用方。 */
-    fun save() {
-        // no-op
-    }
-
-    fun addOrUpdate(
+    /** Batch callers reload the shelf once after all native commits. */
+    internal fun registerBook(
         title: String,
         uri: String,
         chapter: Int = 0,
-        chapterTitle: String? = null
+        chapterTitle: String? = null,
     ): BookEntry {
         val result = RustBridge.addOrUpdateBook(
             dataDir,
@@ -57,23 +75,15 @@ class Library(private val context: Context, loadImmediately: Boolean = true) {
             chapterTitle ?: ""
         )
 
-        val returnedEntry = json.decodeFromString<BookEntry>(
+        return json.decodeFromString<BookEntry>(
             checkNotNull(result) { "Cannot save book" }
         )
-        load()
-        return returnedEntry
     }
 
     fun rename(uri: String, title: String) {
         val result = org.json.JSONObject(RustBridge.renameBook(dataDir, uri, title) ?: error("Reader core returned no result"))
         check(result.optBoolean("ok")) { result.optString("error") }
         load()
-    }
-
-    fun remove(index: Int) {
-        if (index in books.indices) {
-            removeByUri(books[index].uri)
-        }
     }
 
     fun removeByUri(uri: String): Boolean {
@@ -84,65 +94,39 @@ class Library(private val context: Context, loadImmediately: Boolean = true) {
         return removed
     }
 
-    fun updateChapter(uri: String, chapter: Int, chapterTitle: String? = null) {
-        RustBridge.updateChapter(dataDir, uri, chapter, chapterTitle ?: "")
-
-        // 轻量更新本地内存态，避免每次翻页都完整 reload
-        val idx = books.indexOfFirst { it.uri == uri }
-        if (idx >= 0) {
-            val prev = books[idx]
-            val mergedTitle = chapterTitle
-                ?: if (prev.lastChapter == chapter) prev.lastChapterTitle else null
-            books[idx] = prev.copy(
-                lastChapter = chapter,
-                lastChapterTitle = mergedTitle,
-                lastOpened = if (prev.lastChapter != chapter || prev.lastBlock != 0 || prev.lastCharOffset != 0) System.currentTimeMillis() else prev.lastOpened
-            )
-        } else {
-            load()
-        }
-    }
-
-    /** Accept a position already chosen by peer sync without recording a new local edit. */
-    fun applyRemotePosition(uri: String, chapter: Int, chapterTitle: String?, block: Int, charOffset: Int) {
-        RustBridge.applyRemotePosition(dataDir, uri, chapter, chapterTitle ?: "", block, charOffset)
-        val index = books.indexOfFirst { it.uri == uri }
-        if (index >= 0) books[index] = books[index].copy(lastChapter = chapter, lastBlock = block,
-            lastCharOffset = charOffset, lastChapterTitle = chapterTitle ?: books[index].lastChapterTitle)
-    }
-
     fun updatePosition(
         uri: String,
         chapter: Int,
         chapterTitle: String? = null,
         block: Int = 0,
-        charOffset: Int = 0
+        charOffset: Int,
+        editedAt: Long,
     ) {
         val safeBlock = block.coerceAtLeast(0)
         val safeOffset = charOffset.coerceAtLeast(0)
-        RustBridge.updatePosition(
+        val recorded = RustBridge.updatePosition(
             dataDir,
             uri,
             chapter,
             chapterTitle ?: "",
             safeBlock,
-            safeOffset
+            safeOffset,
+            editedAt,
         )
+        // Rust rejects an older event when a remote edit won during the queue wait.
+        // Do not manufacture an in-memory position that was never committed.
+        if (!recorded) return
         val idx = books.indexOfFirst { it.uri == uri }
         if (idx >= 0) {
             val previous = books[idx]
-            books[idx] = previous.copy(
+            val updated = previous.copy(
                 lastChapter = chapter,
                 lastBlock = safeBlock,
                 lastCharOffset = safeOffset,
                 lastChapterTitle = chapterTitle ?: previous.lastChapterTitle,
-                lastOpened = if (previous.lastChapter != chapter || previous.lastBlock != safeBlock || previous.lastCharOffset != safeOffset) System.currentTimeMillis() else previous.lastOpened
+                lastOpened = if (previous.lastChapter != chapter || previous.lastBlock != safeBlock || previous.lastCharOffset != safeOffset) editedAt else previous.lastOpened
             )
+            shelf = shelf.copy(books = books.toMutableList().also { it[idx] = updated })
         }
-    }
-
-    /** 按最近打开时间排序，返回索引列表 */
-    fun sortedIndicesByRecent(): List<Int> {
-        return books.indices.sortedByDescending { books[it].lastOpened }
     }
 }

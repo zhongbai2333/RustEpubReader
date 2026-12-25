@@ -24,7 +24,8 @@ internal object ReaderSelectionRuntimeChecks {
     fun run(test: Instrumentation, reducedMotion:Boolean=false) {
         val context=test.targetContext
         check(context.packageName=="local.reader.columns") {"Use the isolated diagnostic app"}
-        val output=File(context.cacheDir,if(reducedMotion) "selection-reduced-runtime" else "selection-runtime").also {check(it.mkdirs())}
+        val output = File(context.cacheDir, if (reducedMotion) "selection-reduced-runtime" else "selection-runtime")
+        check(output.isDirectory || output.mkdirs())
         val report=JSONObject();val cases=JSONArray()
         var activity:MainActivity?=null
         try {
@@ -71,8 +72,10 @@ internal object ReaderSelectionRuntimeChecks {
                 if(reducedMotion) await("System animator duration scale is not disabled") {!android.animation.ValueAnimator.areAnimatorsEnabled()}
                 report.put("system_animators_enabled",android.animation.ValueAnimator.areAnimatorsEnabled())
                 test.runOnMainSync {
-                    vm.updateForceSingleColumn(true);vm.updateFontSize(24f)
-                    vm.updateReaderPageAnimation(if(mode=="Scroll") "None" else mode);vm.updateScrollMode(mode=="Scroll")
+                    vm.settings.updateLayout {
+                        copy(forceSingleColumn = true, fontSize = 24f,
+                            pageAnimation = if (mode == "Scroll") "None" else mode, scroll = mode == "Scroll")
+                    }
                     vm.goToPosition(0,1,0)
                 }
                 // Let mode/font reflow finish before sampling touch geometry.
@@ -98,10 +101,33 @@ internal object ReaderSelectionRuntimeChecks {
                     val value=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,point.x,point.y,0);value.source=InputDevice.SOURCE_TOUCHSCREEN
                     check(test.uiAutomation.injectInputEvent(value,true));value.recycle()
                 }
-                event(MotionEvent.ACTION_DOWN,first);Thread.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong()+200)
-                for(step in 1..16) {event(MotionEvent.ACTION_MOVE,first+(last-first)*(step/16f));Thread.sleep(25)}
-                event(MotionEvent.ACTION_UP,last)
-                await("Native drag did not select the exact Unicode excerpt in $mode: $excerpt / $selected") {excerpt==expected && selected!=null}
+                fun selectExcerpt() {
+                    event(MotionEvent.ACTION_DOWN, first)
+                    Thread.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 200)
+                    for (step in 1..16) {
+                        event(MotionEvent.ACTION_MOVE, first + (last - first) * (step / 16f))
+                        Thread.sleep(25)
+                    }
+                    event(MotionEvent.ACTION_UP, last)
+                    await("Expected Unicode selection in $mode at $first to $last, got $selected / $excerpt") { excerpt == expected && selected != null }
+                }
+                fun reading(): Boolean {
+                    var visible = false
+                    test.runOnMainSync { visible = vm.pageVisible }
+                    return visible
+                }
+                await("Visible page never started reading in $mode") { reading() }
+                selectExcerpt()
+                if (mode == "None" || mode == "Slide") {
+                    click(I18n.t(if (mode == "None") "selection.dictionary" else "selection.translate"))
+                    await("Lookup did not replace the selection") {
+                        selected == null && nodes().any { it.text?.toString() == I18n.t("services.missing") }
+                    }
+                    check(!reading()) { "Reading resumed behind the lookup dialog" }
+                    click(I18n.t("common.close"))
+                    await("Closing lookup did not resume reading") { reading() }
+                    selectExcerpt()
+                }
                 val selection=checkNotNull(selected)
                 check(block==1 && begin==0) {"Selection did not target the canonical fixture prefix: $block/$begin"}
                 check(selection==TextSelectionState(block,begin,block,begin+expected.length)) {"Native UTF16 range changed in $mode: $selection"}

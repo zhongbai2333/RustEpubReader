@@ -4,14 +4,17 @@
 
 | Entry | Checks and output |
 | --- | --- |
-| `ci.yml`: main/dev pushes, PRs, manual | Rust fmt / locked metadata / strict Clippy / workspace tests; native Windows core safety tests; Android JVM tests and Release lint; all three platform builds |
+| `ci.yml`: main/dev pushes, PRs, manual | Version and tool tests, translations, fonts, Rust formatting, Clippy, workspace tests, EPUB comparison, native Windows core tests, Android JVM tests and Release lint, all three platform builds |
 | `desktop-build.yml`: reusable | Windows x64/arm64 ZIP, Linux x64/arm64 ZIP, macOS Intel/Apple Silicon DMG |
 | `android-build.yml`: reusable | Three per-ABI Release APKs; publishing secrets are optional, otherwise development signing |
 | `ios-build.yml`: reusable or manual | Rust core/bridge tests, native Swift logic checks, IPA packaging regressions, ad-hoc signed arm64 simulator Debug app, unsigned arm64 device Release archive and IPA with SHA-256 receipt |
+| `performance.yml` on schedule or manual dispatch | Shared Rust core performance probe and its test suite |
 | `pr-review.yml`: `run-build` label | Reuses all three builds for the PR head SHA |
 | `release.yml`: `v*` tag or manual tag | Requires all three builds; publishes desktop/Android packages and the unsigned iOS IPA; signing instructions appear in the release notes. Checksums, build information and iOS simulator/archive artifacts remain in Actions |
 
-Both `ios/**` and `ios-bridge/**` trigger CI. The shared Xcode scheme and local
+The path filters cover all clients and bridges, `.cargo/**`, `icon/**`,
+shared test fixtures, resources, scripts and vendored code. Documentation-only
+changes can use manual dispatch. The shared Xcode scheme and local
 ONNX Runtime binding sources belong in Git. The ONNX Runtime XCFramework is
 downloaded from NuGet and verified before Xcode runs.
 
@@ -39,7 +42,7 @@ later runs before claiming a speed improvement. See GitHub's
 
 The release ZIP contains the reader executable and relies on system GTK, audio,
 keyboard and graphics libraries. A build passing without starting a window does
-not check runtime-loaded libraries. On Ubuntu24.04, install:
+not check runtime-loaded libraries. On Ubuntu 24.04, install:
 
 ```sh
 sudo apt-get install libgtk-3-0t64 libasound2t64 libxkbcommon-x11-0 \
@@ -60,7 +63,7 @@ Use Python 3.9 or newer from any platform; no extra packages are needed:
 ```sh
 python3 scripts/bump-version.py --check
 python3 scripts/bump-version.py patch --dry-run
-python3 scripts/bump-version.py patch       # 2.0.2 -> 2.0.3
+python3 scripts/bump-version.py patch       # increment patch
 python3 scripts/bump-version.py minor       # increment minor, reset patch
 python3 scripts/bump-version.py major       # increment major, reset minor/patch
 python3 scripts/bump-version.py 2.1.0       # choose a greater stable X.Y.Z
@@ -77,10 +80,11 @@ downgrades, and missing fields before writing; ordinary write failures roll back
 completed writes. Review the resulting diff before committing.
 
 If a local test installation used build-number overrides, pass greater numbers
-explicitly, for example:
+explicitly. Set both variables below to numbers higher than the installed and
+committed values before running this command.
 
 ```sh
-python3 scripts/bump-version.py --build-only --ios-build 1017.8 --android-code 14
+python3 scripts/bump-version.py --build-only --ios-build "$NEXT_IOS_BUILD" --android-code "$NEXT_ANDROID_CODE"
 ```
 
 The defaults come from the current project version files, not connected devices or previous
@@ -88,10 +92,10 @@ build outputs. Xcode/Gradle command-line overrides still take precedence when
 building. This script does not build, sign, install, commit, tag, or publish.
 
 CI checks version consistency and tests the updater. Release builds first require
-the tag to equal the source version, using
-`python3 scripts/bump-version.py --check --tag v2.0.2`. Create/push that tag only
-after committing the intended version changes. Historical examples, test fixtures
-and third-party versions are not updated by the script.
+the tag to equal the source version. To check a proposed release tag locally, set
+`RELEASE_TAG` to the intended tag including the `v` prefix, then run
+`python3 scripts/bump-version.py --check --tag "$RELEASE_TAG"`. The script leaves
+historical examples, test fixtures and third-party versions unchanged.
 
 Desktop and Android update notices compare numeric stable versions, so an older
 published release is not offered to a newer test build. Android chooses an APK
@@ -174,25 +178,28 @@ for isolated data, setting restoration, evidence and exact invocation.
 
 ## Local gates
 
-Run from the repository root:
+Run these commands at the root of a Git checkout. The iOS and performance
+tests use the current commit and Git's file list to verify build inputs.
 
 ```sh
 python3 scripts/bump-version.py --check
-python3 scripts/test-bump-version.py
 cargo fmt --all -- --check
-cargo metadata --locked --format-version 1
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 python3 scripts/check-i18n.py
-python3 scripts/test-i18n.py
+python3 scripts/check-font-catalog.py
+for suite in scripts/test-*.py; do python3 "$suite" || exit 1; done
 python3 -m unittest discover -s ios/Tests -p test_unsigned_ipa.py
+git status --short
 git diff --check
+git diff --cached --check
 ```
 
-On macOS with full Xcode:
+On macOS, select a full Xcode installation with `xcode-select` or set
+`DEVELOPER_DIR`. Prepare the local Swift package before invoking Xcode.
 
 ```sh
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+python3 ios/scripts/prepare-onnxruntime.py
 ios/scripts/check-layout.sh
 ios/scripts/check-oauth.sh
 ios/scripts/check-appearance.sh
@@ -209,12 +216,13 @@ xcodebuild -project ios/RustEpubReader.xcodeproj -scheme ReaderPreview \
   -derivedDataPath target/ios-local/Device \
   -archivePath target/ios-local/ReaderPreview.xcarchive \
   CODE_SIGNING_ALLOWED=NO ARCHS=arm64 archive
+version=$(sed -n 's/^APP_VERSION_NAME=//p' android/gradle.properties)
+python3 scripts/bump-version.py --check --tag "v$version" || exit 1
+ipa="target/ios-local/assets/RustEpubReader-iOS-arm64-v$version-unsigned.ipa"
 python3 ios/scripts/package-unsigned-ipa.py pack \
   --archive target/ios-local/ReaderPreview.xcarchive \
-  --output-dir target/ios-local/assets --version v2.0.2
-python3 ios/scripts/package-unsigned-ipa.py verify \
-  target/ios-local/assets/RustEpubReader-iOS-arm64-v2.0.2-unsigned.ipa \
-  --checksum target/ios-local/assets/RustEpubReader-iOS-arm64-v2.0.2-unsigned.ipa.sha256
+  --output-dir target/ios-local/assets --version "v$version"
+python3 ios/scripts/package-unsigned-ipa.py verify "$ipa" --checksum "$ipa.sha256"
 ```
 
 Android uses JDK 21 to align CI with the locally verified environment. The Java
@@ -226,12 +234,53 @@ then installs NDK 26.1.10909125. The setup action v3 defaults to the obsolete
 With SDK configured, run from `android/`:
 
 ```sh
-./gradlew :app:testDebugUnitTest :app:lintVitalRelease -x cargoBuild
+./gradlew :pagecurl:testDebugUnitTest :app:testDebugUnitTest :app:lintVitalRelease -x cargoBuild
 ./gradlew :app:assembleRelease
 ```
 
 Skipping `cargoBuild` is limited to JVM tests/lint; it is never used for APK
 packaging. Native builds use `--locked` and all three Android Rust targets.
+
+### Floating reader checks
+
+The shared navigation and onboarding sample lives in
+`core/tests/fixtures/native-reading-modes.epub`. Gradle includes the core fixture
+directory in the instrumentation APK. The mobile runner copies the same file
+into its isolated iOS installation.
+
+Keep pagination, position restoration and shortcut tests in the normal Rust
+and Android test runs. Android's `:pagecurl:testDebugUnitTest` covers a position
+restored before the first layout, which can happen when closing the overlay.
+Running only the app module's tests misses that regression.
+
+For Android overlay or lifecycle changes, use an isolated API 29+ emulator.
+Build the diagnostic app and its instrumentation APK from `android/`.
+
+```sh
+./gradlew -PREADER_DIAGNOSTIC_APPLICATION_ID=local.reader.floating \
+  :app:assembleDebug :app:assembleDebugAndroidTest
+```
+
+Install the matching ABI's debug APK and the test APK. Enable “Display over
+other apps” for the diagnostic app, keep illustrations enabled and select
+realistic page turns. Run the following checks on the unlocked emulator.
+
+```sh
+for check in floating floating-preview floating-close; do
+  adb shell am instrument -w -e check "$check" \
+    local.reader.floating.test/com.zhongbai233.epub.reader.ui.reader.IllustrationInstrumentation
+done
+```
+
+Look for `floating=passed`, `preview=passed` and `close=passed`. The overlay
+tests generate their own book in the app cache. They check zoom, dismissal and
+the restored reading position. The rendering check alone needs no overlay permission.
+
+For AVKit changes, run the [iOS verification host](../ios/README.md) and
+`FloatingReaderUITests` with PiP in the upper right of a portrait iPad simulator.
+The button tests depend on system control placement. Verify background narration
+and lock-screen controls on a physical device before release. Check desktop
+global shortcut conflicts and window focus on each affected window system.
 
 ## Commit boundary
 

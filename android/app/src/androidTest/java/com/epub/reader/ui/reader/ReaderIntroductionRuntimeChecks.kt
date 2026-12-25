@@ -11,6 +11,7 @@ import com.zhongbai233.epub.reader.MainActivity
 import com.zhongbai233.epub.reader.i18n.I18n
 import com.zhongbai233.epub.reader.model.*
 import com.zhongbai233.epub.reader.viewmodel.ReaderViewModel
+import com.zhongbai233.epub.reader.viewmodel.ReadingLayout
 import java.io.File
 import org.json.JSONObject
 
@@ -38,12 +39,12 @@ internal object ReaderIntroductionRuntimeChecks {
         }
         try {
             var (activity,vm)=start()
-            check(!vm.isScrollMode && vm.readerPageAnimation=="Realistic" && vm.showImmersiveStatus)
-            check(vm.appearanceLinkage.source==AutomaticAppearanceSource.ambient && !vm.readerIntroductionSeen)
+            check(!vm.settings.layout.scroll && vm.settings.layout.pageAnimation=="Realistic" && vm.settings.showImmersiveStatus)
+            check(vm.settings.appearanceLinkage.source==AutomaticAppearanceSource.ambient && !vm.settings.readerIntroductionSeen)
             val fixture=File(context.filesDir,"reading-introduction.epub")
-            test.context.assets.open("first-reader.epub").use {input->fixture.outputStream().use {input.copyTo(it)}}
-            test.runOnMainSync {vm.updateLanguage("zh_cn");vm.openFromPath(fixture.path)}
-            await("First introduction did not appear") {contains("reader.intro_title") && vm.readerIntroductionSeen}
+            test.context.assets.open("native-reading-modes.epub").use {input->fixture.outputStream().use {input.copyTo(it)}}
+            test.runOnMainSync {vm.settings.updateLanguage("zh_cn");vm.openFromPath(fixture.path)}
+            await("First introduction did not appear") {contains("reader.intro_title") && vm.settings.readerIntroductionSeen}
             screen("introduction")
             var startNode=nodes().firstOrNull {it.text?.toString()==I18n.t("reader.intro_start") || it.contentDescription?.toString()==I18n.t("reader.intro_start")}
                 ?: error("Introduction start label missing")
@@ -54,24 +55,50 @@ internal object ReaderIntroductionRuntimeChecks {
             await("Reopened book not ready") {vm.currentBook!=null && !vm.isLoading}
             test.waitForIdleSync();Thread.sleep(800)
             check(!contains("reader.intro_title"))
-            test.runOnMainSync {vm.updateScrollMode(true);vm.updateReaderPageAnimation("Slide");vm.updateShowImmersiveStatus(false);vm.updateAppearanceLinkage(vm.appearanceLinkage.copy(source=AutomaticAppearanceSource.system));activity.finish()}
+            test.runOnMainSync {
+                vm.settings.updateLayout {
+                    copy(scroll = true, pageAnimation = "Slide", fontFamily = "Serif", latinFontFamily = "Monospace")
+                }
+                vm.settings.updateReadingAppearance(ReadingAppearance(selected = "green"))
+                vm.settings.updateShowImmersiveStatus(false)
+                vm.settings.updateAppearanceLinkage(vm.settings.appearanceLinkage.copy(source = AutomaticAppearanceSource.system))
+                vm.settings.dictionary.updateProvider("json")
+                vm.settings.translation.updateModel("test-model")
+                activity.finish()
+            }
             val restarted=start();activity=restarted.first;vm=restarted.second
-            check(vm.readerIntroductionSeen && vm.isScrollMode && vm.readerPageAnimation=="Slide" && !vm.showImmersiveStatus)
-            check(vm.appearanceLinkage.source==AutomaticAppearanceSource.system)
+            check(vm.settings.readerIntroductionSeen && vm.settings.layout.scroll && vm.settings.layout.pageAnimation=="Slide" && !vm.settings.showImmersiveStatus)
+            check(vm.settings.appearanceLinkage.source==AutomaticAppearanceSource.system)
             await("Restored reading not ready") {vm.currentBook!=null && !vm.isLoading}
             test.waitForIdleSync();Thread.sleep(800)
             check(!contains("reader.intro_title"))
             test.runOnMainSync {activity.finish()}
             context.getSharedPreferences("reader_settings",0).edit().remove("reader.introduction.v1").commit()
             val upgraded=start();activity=upgraded.first;vm=upgraded.second
-            check(vm.readerIntroductionSeen && vm.isScrollMode && vm.readerPageAnimation=="Slide" && !vm.showImmersiveStatus)
+            check(vm.settings.readerIntroductionSeen && vm.settings.layout.scroll && vm.settings.layout.pageAnimation=="Slide" && !vm.settings.showImmersiveStatus)
             await("Upgraded reading not ready") {vm.currentBook!=null && !vm.isLoading}
             test.waitForIdleSync();Thread.sleep(500)
             check(!contains("reader.intro_title"))
+            check(vm.settings.layout.latinFontFamily == "Monospace" && vm.settings.layout.fontFamily == "Serif")
+            check(vm.settings.readingAppearance.selected == "green")
+            test.runOnMainSync {
+                vm.settings.resetDisplay()
+                activity.finish()
+            }
+            val reset = start()
+            activity = reset.first
+            vm = reset.second
+            check(vm.settings.layout == ReadingLayout() && vm.settings.readingAppearance == ReadingAppearance())
+            check(!vm.settings.showImmersiveStatus && vm.settings.readerIntroductionSeen && vm.settings.readerLanguage == "zh_cn")
+            check(vm.settings.appearanceLinkage.source == AutomaticAppearanceSource.system)
+            check(vm.settings.dictionary.provider == "json" && vm.settings.translation.provider == "openai")
+            check(vm.settings.translation.model == "test-model" && vm.settings.dictionary.model != "test-model")
+            await("Reset lost the last book") { vm.currentBook != null && !vm.isLoading }
+            report.put("display_reset_survives_restart", true)
             report.put("existing_reader_upgrade_no_repeat",true)
             report.put("passed",true).put("fresh_defaults",true).put("shown_marked_before_dismiss",true).put("second_book_no_repeat",true).put("restart_no_repeat",true).put("saved_choices_preserved",true)
             // Rehearse the first entry again only in this isolated diagnostic app.
-            test.runOnMainSync {vm.updateScrollMode(false);vm.updateReaderPageAnimation("Realistic");vm.updateShowImmersiveStatus(true);vm.updateAppearanceLinkage(AppearanceLinkage.firstRun());activity.finish()}
+            test.runOnMainSync {vm.settings.updateLayout { copy(scroll = false, pageAnimation = "Realistic") };vm.settings.updateShowImmersiveStatus(true);vm.settings.updateAppearanceLinkage(AppearanceLinkage.firstRun());activity.finish()}
             context.getSharedPreferences("reader_settings",0).edit().putBoolean("reader.introduction.v1",false).commit()
             start()
             await("Preview introduction did not appear") {contains("reader.intro_title")}

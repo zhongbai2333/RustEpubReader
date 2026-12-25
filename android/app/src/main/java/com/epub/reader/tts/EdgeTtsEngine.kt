@@ -1,33 +1,19 @@
 package com.zhongbai233.epub.reader.tts
 
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.util.Log
 import kotlinx.coroutines.*
 import okhttp3.*
 import okio.ByteString
-import java.io.File
-import java.io.FileOutputStream
 import java.security.MessageDigest
-import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Edge TTS engine — implements Microsoft Edge Read Aloud API via WebSocket.
- *
- * Usage:
- *   val engine = EdgeTtsEngine(cacheDir)
- *   engine.synthesize("你好世界", "zh-CN-XiaoxiaoNeural", 0, 0) // returns MP3 bytes
- */
-class EdgeTtsEngine(private val cacheDir: File) {
-
+/** Edge Read Aloud transport. Playback and temporary files belong to TtsManager. */
+internal class EdgeTtsEngine : SpeechEngine {
     companion object {
         private const val TAG = "EdgeTTS"
         private const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-        private const val VOICE_LIST_URL =
-            "https://api.msedgeservices.com/tts/cognitiveservices/voices/list?Ocp-Apim-Subscription-Key=$TRUSTED_CLIENT_TOKEN"
         private const val WSS_URL =
             "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=$TRUSTED_CLIENT_TOKEN"
         private const val AUDIO_OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3"
@@ -49,14 +35,16 @@ class EdgeTtsEngine(private val cacheDir: File) {
      * @param volume  Volume adjustment, e.g. -50, 0, +50.
      * @return MP3 audio bytes, or null on failure.
      */
-    suspend fun synthesize(
+    override suspend fun synthesize(
         text: String,
         voice: String,
-        rate: Int = 0,
-        volume: Int = 0
+        rate: Int,
+        volume: Int
     ): ByteArray? = withContext(Dispatchers.IO) {
         try {
             synthesizeInternal(text, voice, rate, volume)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.e(TAG, "synthesize failed", e)
             null
@@ -193,7 +181,7 @@ class EdgeTtsEngine(private val cacheDir: File) {
         .replace("\"", "&quot;")
         .replace("'", "&apos;")
 
-    fun shutdown() {
+    override fun shutdown() {
         client.dispatcher.executorService.shutdown()
     }
 }

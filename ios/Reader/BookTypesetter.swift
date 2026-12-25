@@ -313,7 +313,7 @@ enum BookTypesetter {
         return nil
     }
 
-    private static func cachedIllustration(_ encoded: String) -> UIImage? {
+    static func cachedIllustration(_ encoded: String) -> UIImage? {
         let key = encoded as NSString
         if let image = illustrationCache.object(forKey: key) { return image }
         guard let bytes = Data(base64Encoded: encoded), let image = decodedIllustration(bytes, maxSize: 2048) else { return nil }

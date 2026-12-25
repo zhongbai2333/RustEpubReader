@@ -1,18 +1,15 @@
 //! The main reading interface, integrating text layout and UI overlays.
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use eframe::egui;
-use egui::{Color32, FontId, UiBuilder};
+use egui::Color32;
 
 use crate::app::{ReaderApp, TextSelection};
 use reader_core::epub::ContentBlock;
-use reader_core::library::HighlightColor;
 
 use super::{reader_block::*, reader_state::*};
 
-type BlockHighlightRanges = HashMap<usize, Vec<(usize, usize, HighlightColor)>>;
 type ChapterHighlightRanges = HashMap<usize, BlockHighlightRanges>;
 
 #[cfg(test)]
@@ -92,26 +89,14 @@ impl ReaderApp {
         self.page_block_ranges =
             self.measured_chapter_pages(ui, self.current_chapter, available_height, max_width);
         self.total_pages = self.page_block_ranges.len().max(1);
+        let landing = self.reader_navigation.pending_chapter_turn.take();
         if let Some(block) = self.pending_restore_block.take() {
             self.current_page = self
                 .page_block_ranges
-                .iter()
-                .enumerate()
-                .filter(|(page, (start, end))| {
-                    *start <= block
-                        && block < *end
-                        && (*start != block
-                            || self
-                                .page_block_ranges
-                                .fragment(*page)
-                                .is_none_or(|f| f.char_offset <= self.current_char_offset))
-                })
-                .map(|(page, _)| page)
-                .next_back()
-                .unwrap_or_else(|| self.total_pages.saturating_sub(1));
-        }
-        if self.current_page >= self.total_pages {
-            self.current_page = self.total_pages.saturating_sub(1);
+                .page_at(block, self.current_char_offset)
+                .unwrap_or(self.total_pages - 1);
+        } else if landing == Some(super::reader_navigation::ChapterLanding::Last) {
+            self.current_page = self.total_pages - 1;
         }
         self.pages_dirty = false;
     }
@@ -125,39 +110,31 @@ impl ReaderApp {
             .any(|&(start, end)| start <= block && block < end)
     }
 
-    pub fn render_reader(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn prepare_reader_chapters(&mut self, center: usize) -> Result<(), String> {
         if self.native_book_path != self.book_path {
-            self.reader_render_blocks = None;
+            self.page_transition = None;
             self.native_events.clear();
             self.publication_note = None;
             self.native_applied.clear();
             self.native_book_path = self.book_path.clone();
         }
         if let Some(book) = self.book.as_mut() {
-            let mut start = self.current_chapter.saturating_sub(1);
+            let mut start = center.saturating_sub(1);
             let mut end = if self.scroll_mode {
-                (self.current_chapter + 4).min(book.chapters.len())
+                (center + 4).min(book.chapters.len())
             } else {
-                (self.current_chapter + 2).min(book.chapters.len())
+                (center + 2).min(book.chapters.len())
             };
             if self.scroll_mode
                 && !self
                     .continuous_scroll
-                    .needs_reset(self.current_chapter, book.chapters.len())
+                    .needs_reset(center, book.chapters.len())
             {
                 start = start.min(self.continuous_scroll.start_chapter);
                 end = end.max(self.continuous_scroll.loaded_end);
             }
-            match book.ensure_chapter_window(start, end) {
-                Ok(evicted) => {
-                    for index in evicted {
-                        self.native_applied.remove(&index);
-                    }
-                }
-                Err(error) => {
-                    self.error_msg = Some(error);
-                    return;
-                }
+            for index in book.ensure_chapter_window(start, end)? {
+                self.native_applied.remove(&index);
             }
             for (index, chapter) in book.chapters.iter_mut().enumerate().take(end).skip(start) {
                 let events = self.native_events.entry(index).or_default();
@@ -176,7 +153,6 @@ impl ReaderApp {
                             errors.join("; ")
                         );
                     }
-                    self.reader_render_blocks = None;
                     self.native_applied.insert(index, signature);
                     let changed = chapter
                         .blocks
@@ -187,6 +163,14 @@ impl ReaderApp {
                         changed && (self.scroll_mode || index == self.current_chapter);
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn render_reader(&mut self, ui: &mut egui::Ui) {
+        if let Err(error) = self.prepare_reader_chapters(self.current_chapter) {
+            self.error_msg = Some(error);
+            return;
         }
         // Push current typography settings into thread-locals
         set_spacing(
@@ -235,22 +219,7 @@ impl ReaderApp {
         CSC_READWRITE.set(self.csc_mode == reader_core::csc::CorrectionMode::ReadWrite);
         CSC_RECTS.with(|r| r.borrow_mut().clear());
 
-        if self.reader_page_animation == "Realistic" {
-            self.page_anim_progress = 1.;
-            self.page_anim_cross_chapter = false;
-            self.page_anim_cross_chapter_snapshot = None;
-        }
-        if self.page_anim_progress < 1.0 {
-            self.page_anim_progress =
-                (self.page_anim_progress + self.reader_page_animation_speed).min(1.0);
-            // Request repaint after a short delay to cap animation frame rate (~60fps)
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        if self.page_anim_progress >= 1.0 && self.page_anim_cross_chapter {
-            self.page_anim_cross_chapter = false;
-            self.page_anim_cross_chapter_snapshot = None;
-        }
+        self.advance_page_transition(ui.ctx());
 
         let effective_font_family = if self.defer_custom_font_for_frame {
             "Sans".to_string()
@@ -281,27 +250,12 @@ impl ReaderApp {
         let mut clicked_link: Option<String> = None;
         let mut curl_consumed_frame = false;
 
-        let current_chapter_data = self.book.as_ref().and_then(|book| {
-            book.chapters.get(self.current_chapter).map(|chapter| {
-                (
-                    chapter.title.clone(),
-                    {
-                        if self.pages_dirty
-                            || self
-                                .reader_render_blocks
-                                .as_ref()
-                                .is_none_or(|(index, _)| *index != self.current_chapter)
-                        {
-                            self.reader_render_blocks =
-                                Some((self.current_chapter, Arc::new(chapter.blocks.clone())));
-                        }
-                        self.reader_render_blocks.as_ref().unwrap().1.clone()
-                    },
-                    book.chapters.len(),
-                )
-            })
-        });
-        if let Some((title, blocks, total_ch)) = current_chapter_data {
+        if let Some(total_ch) = self
+            .book
+            .as_ref()
+            .map(|book| book.chapters.len())
+            .filter(|n| self.current_chapter < *n)
+        {
             if self.reader_layout_anchor.is_some_and(|(chapter, block)| {
                 chapter != self.current_chapter || !self.visible_page_contains_block(block)
             }) {
@@ -326,6 +280,7 @@ impl ReaderApp {
                             .map_or(self.current_block, |(_, block)| block),
                     );
                 }
+                self.page_transition = None;
                 self.pages_dirty = true;
                 self.last_avail_width = available_width;
                 self.last_avail_height = available_height;
@@ -373,44 +328,25 @@ impl ReaderApp {
                     );
                 }
             }
-            let (block_start, block_end) = if self.scroll_mode {
-                (0, blocks.len())
-            } else if let Some(&(s, e)) = self.page_block_ranges.get(self.current_page) {
-                (s.min(blocks.len()), e.min(blocks.len()))
-            } else {
-                (0, blocks.len())
+            let scroll_delta =
+                if self.scroll_mode && ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+                    ui.input(|i| i.raw_scroll_delta.y)
+                } else {
+                    0.
+                };
+            if scroll_delta != 0. {
+                self.tts_detach_view();
+            }
+            let style = ContentStyle {
+                h_margin,
+                text_width,
+                font_size: self.font_size,
+                title_font_scale: self.title_font_scale,
+                bg_color: self.reader_bg_color,
+                font_color: self.reader_font_color,
+                font_family_name: &effective_font_family,
+                i18n: &self.i18n,
             };
-            let show_title = self.scroll_mode || self.current_page == 0;
-
-            // Build per-block highlight ranges for the current chapter
-            // Each block can have multiple highlight ranges with different colors
-            let highlight_ranges: std::collections::HashMap<
-                usize,
-                Vec<(usize, usize, reader_core::library::HighlightColor)>,
-            > = self
-                .book_config
-                .as_ref()
-                .map(|cfg| {
-                    let mut map: std::collections::HashMap<
-                        usize,
-                        Vec<(usize, usize, reader_core::library::HighlightColor)>,
-                    > = std::collections::HashMap::new();
-                    for h in cfg
-                        .highlights
-                        .iter()
-                        .filter(|h| h.chapter == self.current_chapter)
-                    {
-                        // Only single-block highlights supported for now
-                        map.entry(h.start_block).or_default().push((
-                            h.start_offset,
-                            h.end_offset,
-                            h.color.clone(),
-                        ));
-                    }
-                    map
-                })
-                .unwrap_or_default();
-
             if self.scroll_mode {
                 let mut layout_hasher = std::collections::hash_map::DefaultHasher::new();
                 text_width.to_bits().hash(&mut layout_hasher);
@@ -435,16 +371,6 @@ impl ReaderApp {
                 let loaded_end = self.continuous_scroll.loaded_end;
                 let start_chapter = self.continuous_scroll.start_chapter;
                 let scroll_adjustment = self.continuous_scroll.take_scroll_adjustment();
-                let continuous_chapters: Vec<(String, Vec<ContentBlock>)> = self
-                    .book
-                    .as_ref()
-                    .map(|book| {
-                        book.chapters[start_chapter..loaded_end]
-                            .iter()
-                            .map(|chapter| (chapter.title.clone(), chapter.blocks.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let loaded_highlights: ChapterHighlightRanges = self
                     .book_config
                     .as_ref()
@@ -467,17 +393,10 @@ impl ReaderApp {
                         by_chapter
                     })
                     .unwrap_or_default();
-                let empty_highlights: HashMap<
-                    usize,
-                    Vec<(usize, usize, reader_core::library::HighlightColor)>,
-                > = HashMap::new();
-                if ui.rect_contains_pointer(ui.available_rect_before_wrap())
-                    && ui.input(|i| i.raw_scroll_delta.y != 0.0)
-                {
-                    let scroll_delta_y = ui.input(|i| i.raw_scroll_delta.y);
+                let empty_highlights = BlockHighlightRanges::new();
+                if scroll_delta != 0. {
                     self.continuous_scroll
-                        .allow_prepend_after_user_scroll(scroll_delta_y);
-                    self.tts_detach_view();
+                        .allow_prepend_after_user_scroll(scroll_delta);
                 }
                 let programmed_scroll = self.scroll_to_top
                     || scroll_adjustment != 0.
@@ -493,38 +412,36 @@ impl ReaderApp {
                 }
                 let user_scrolling = ui.rect_contains_pointer(ui.available_rect_before_wrap())
                     && ui.input(|i| i.smooth_scroll_delta.y != 0. || i.pointer.primary_down());
+                let Some(chapters) = self
+                    .book
+                    .as_ref()
+                    .and_then(|book| book.chapters.get(start_chapter..loaded_end))
+                else {
+                    self.continuous_scroll.reset(self.current_chapter, total_ch);
+                    ui.ctx().request_repaint();
+                    return;
+                };
                 let scroll_output = scroll_area.show(ui, |ui| {
-                    for (offset, (chapter_title, chapter_blocks)) in
-                        continuous_chapters.iter().enumerate()
-                    {
+                    for (offset, chapter) in chapters.iter().enumerate() {
                         let chapter_idx = start_chapter + offset;
                         let chapter_top = ui.cursor().top();
-                        let chapter_ranges = loaded_highlights.get(&chapter_idx).unwrap_or(
-                            if chapter_idx == self.current_chapter {
-                                &highlight_ranges
-                            } else {
-                                &empty_highlights
-                            },
-                        );
+                        let content = ChapterContent {
+                            index: chapter_idx,
+                            chapter,
+                            highlights: loaded_highlights
+                                .get(&chapter_idx)
+                                .unwrap_or(&empty_highlights),
+                        };
                         render_content_layout(
                             ui,
-                            h_margin,
-                            text_width,
-                            chapter_title,
-                            chapter_blocks,
-                            0,
-                            chapter_blocks.len(),
-                            true,
-                            None,
-                            self.font_size,
-                            self.title_font_scale,
-                            self.reader_bg_color,
-                            chapter_idx,
-                            self.reader_font_color,
-                            &effective_font_family,
-                            &self.i18n,
+                            style,
+                            &content,
+                            ContentSlice {
+                                blocks: 0..chapter.blocks.len(),
+                                show_title: true,
+                                fragment: None,
+                            },
                             &mut clicked_link,
-                            chapter_ranges,
                         );
                         let chapter_height = (ui.cursor().top() - chapter_top).max(0.0);
                         self.continuous_scroll
@@ -602,577 +519,8 @@ impl ReaderApp {
                         &effective_font_family,
                         &mut clicked_link,
                     );
-                } else if dual_column {
-                    let col_w = (page_rect.width() - DUAL_COLUMN_GAP) / 2.0;
-                    let left_rect = egui::Rect::from_min_size(
-                        page_rect.min,
-                        egui::vec2(col_w, page_rect.height()),
-                    );
-                    let right_rect = egui::Rect::from_min_size(
-                        egui::pos2(page_rect.min.x + col_w + DUAL_COLUMN_GAP, page_rect.min.y),
-                        egui::vec2(col_w, page_rect.height()),
-                    );
-                    let right_page = self.current_page + 1;
-                    let is_anim_dual = self.reader_page_animation != "None"
-                        && self.page_anim_progress < 1.0
-                        && (self.page_anim_from != self.page_anim_to
-                            || self.page_anim_cross_chapter);
-                    if is_anim_dual {
-                        let t = self.page_anim_progress;
-                        let w = page_rect.width();
-                        let dir = self.page_anim_direction;
-                        let to_offset = egui::vec2(dir * (1.0 - t) * w, 0.0);
-                        // "from" spread (sliding out, or static for Cover)
-                        {
-                            let from_offset = if self.reader_page_animation == "Cover" {
-                                egui::vec2(0.0, 0.0)
-                            } else {
-                                egui::vec2(-dir * t * w, 0.0)
-                            };
-                            if let Some(snap) = &self.page_anim_cross_chapter_snapshot {
-                                let snap_blocks = Arc::clone(&snap.blocks);
-                                let snap_ranges = snap.block_ranges.clone();
-                                let snap_total = snap.total_pages;
-                                let snap_from = snap.from_page;
-                                let snap_title = snap.title.clone();
-                                let snap_chapter = snap.chapter;
-                                let from_raw = snap_from.min(snap_total.saturating_sub(1));
-                                let from_left = (from_raw / 2) * 2;
-                                let (fls, fle) = snap_ranges
-                                    .get(from_left)
-                                    .copied()
-                                    .map(|(s, e)| {
-                                        (s.min(snap_blocks.len()), e.min(snap_blocks.len()))
-                                    })
-                                    .unwrap_or((0, snap_blocks.len()));
-                                let left_from_rect = left_rect.translate(from_offset);
-                                ui.allocate_new_ui(
-                                    UiBuilder::new().max_rect(left_from_rect),
-                                    |ui| {
-                                        let clip = left_from_rect.intersect(page_rect);
-                                        ui.set_clip_rect(clip);
-                                        ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                                        render_content_layout(
-                                            ui,
-                                            h_margin,
-                                            text_width,
-                                            &snap_title,
-                                            &snap_blocks,
-                                            fls,
-                                            fle,
-                                            from_left == 0,
-                                            snap_ranges.fragment(from_left),
-                                            self.font_size,
-                                            self.title_font_scale,
-                                            self.reader_bg_color,
-                                            self.current_chapter,
-                                            self.reader_font_color,
-                                            &effective_font_family,
-                                            &self.i18n,
-                                            &mut clicked_link,
-                                            &highlight_ranges,
-                                        );
-                                    },
-                                );
-                                let from_right = from_left + 1;
-                                if from_right < snap_total {
-                                    let (frs, fre) = snap_ranges
-                                        .get(from_right)
-                                        .copied()
-                                        .map(|(s, e)| {
-                                            (s.min(snap_blocks.len()), e.min(snap_blocks.len()))
-                                        })
-                                        .unwrap_or((0, 0));
-                                    let right_from_rect = right_rect.translate(from_offset);
-                                    ui.allocate_new_ui(
-                                        UiBuilder::new().max_rect(right_from_rect),
-                                        |ui| {
-                                            let clip = right_from_rect.intersect(page_rect);
-                                            ui.set_clip_rect(clip);
-                                            ui.painter().rect_filled(
-                                                clip,
-                                                0.0,
-                                                self.reader_bg_color,
-                                            );
-                                            render_content_layout(
-                                                ui,
-                                                h_margin,
-                                                text_width,
-                                                &snap_title,
-                                                &snap_blocks,
-                                                frs,
-                                                fre,
-                                                false,
-                                                snap_ranges.fragment(from_right),
-                                                self.font_size,
-                                                self.title_font_scale,
-                                                self.reader_bg_color,
-                                                snap_chapter,
-                                                self.reader_font_color,
-                                                &effective_font_family,
-                                                &self.i18n,
-                                                &mut clicked_link,
-                                                &highlight_ranges,
-                                            );
-                                        },
-                                    );
-                                }
-                            } else {
-                                let from_raw =
-                                    self.page_anim_from.min(self.total_pages.saturating_sub(1));
-                                let from_left = (from_raw / 2) * 2;
-                                let (fls, fle) = self
-                                    .page_block_ranges
-                                    .get(from_left)
-                                    .copied()
-                                    .map(|(s, e)| (s.min(blocks.len()), e.min(blocks.len())))
-                                    .unwrap_or((0, blocks.len()));
-                                let left_from_rect = left_rect.translate(from_offset);
-                                ui.allocate_new_ui(
-                                    UiBuilder::new().max_rect(left_from_rect),
-                                    |ui| {
-                                        let clip = left_from_rect.intersect(page_rect);
-                                        ui.set_clip_rect(clip);
-                                        ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                                        render_content_layout(
-                                            ui,
-                                            h_margin,
-                                            text_width,
-                                            &title,
-                                            &blocks,
-                                            fls,
-                                            fle,
-                                            from_left == 0,
-                                            self.page_block_ranges.fragment(from_left),
-                                            self.font_size,
-                                            self.title_font_scale,
-                                            self.reader_bg_color,
-                                            self.current_chapter,
-                                            self.reader_font_color,
-                                            &effective_font_family,
-                                            &self.i18n,
-                                            &mut clicked_link,
-                                            &highlight_ranges,
-                                        );
-                                    },
-                                );
-                                let from_right = from_left + 1;
-                                if from_right < self.total_pages {
-                                    let (frs, fre) = self
-                                        .page_block_ranges
-                                        .get(from_right)
-                                        .copied()
-                                        .map(|(s, e)| (s.min(blocks.len()), e.min(blocks.len())))
-                                        .unwrap_or((0, 0));
-                                    let right_from_rect = right_rect.translate(from_offset);
-                                    ui.allocate_new_ui(
-                                        UiBuilder::new().max_rect(right_from_rect),
-                                        |ui| {
-                                            let clip = right_from_rect.intersect(page_rect);
-                                            ui.set_clip_rect(clip);
-                                            ui.painter().rect_filled(
-                                                clip,
-                                                0.0,
-                                                self.reader_bg_color,
-                                            );
-                                            render_content_layout(
-                                                ui,
-                                                h_margin,
-                                                text_width,
-                                                &title,
-                                                &blocks,
-                                                frs,
-                                                fre,
-                                                false,
-                                                self.page_block_ranges.fragment(from_right),
-                                                self.font_size,
-                                                self.title_font_scale,
-                                                self.reader_bg_color,
-                                                self.current_chapter,
-                                                self.reader_font_color,
-                                                &effective_font_family,
-                                                &self.i18n,
-                                                &mut clicked_link,
-                                                &highlight_ranges,
-                                            );
-                                        },
-                                    );
-                                }
-                            }
-
-                            // Cover animation: shadow on leading edge of incoming spread
-                            if self.reader_page_animation == "Cover" {
-                                let to_rect_pos = left_rect.translate(to_offset);
-                                let shadow_w = 28.0f32;
-                                let steps = 8u32;
-                                for i in 0..steps {
-                                    let sub_w = shadow_w / steps as f32;
-                                    let (sub_x, alpha_val) = if dir > 0.0 {
-                                        let x = to_rect_pos.left() - shadow_w + i as f32 * sub_w;
-                                        let a = ((i + 1) as f32 * 70.0 / steps as f32) as u8;
-                                        (x, a)
-                                    } else {
-                                        let x = to_rect_pos.right()
-                                            + (page_rect.width() - left_rect.width())
-                                            + i as f32 * sub_w;
-                                        let a = ((steps - i) as f32 * 70.0 / steps as f32) as u8;
-                                        (x, a)
-                                    };
-                                    let sub_rect = egui::Rect::from_min_size(
-                                        egui::pos2(sub_x, page_rect.top()),
-                                        egui::vec2(sub_w, page_rect.height()),
-                                    );
-                                    ui.painter().rect_filled(
-                                        sub_rect,
-                                        0.0,
-                                        Color32::from_black_alpha(alpha_val),
-                                    );
-                                }
-                            }
-                        }
-                        // "to" spread (sliding in)
-                        let to_raw = self.page_anim_to.min(self.total_pages.saturating_sub(1));
-                        let to_left = (to_raw / 2) * 2;
-                        let (tls, tle) = self
-                            .page_block_ranges
-                            .get(to_left)
-                            .copied()
-                            .map(|(s, e)| (s.min(blocks.len()), e.min(blocks.len())))
-                            .unwrap_or((0, blocks.len()));
-                        let left_to_rect = left_rect.translate(to_offset);
-                        ui.allocate_new_ui(UiBuilder::new().max_rect(left_to_rect), |ui| {
-                            let clip = left_to_rect.intersect(page_rect);
-                            ui.set_clip_rect(clip);
-                            ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                            render_content_layout(
-                                ui,
-                                h_margin,
-                                text_width,
-                                &title,
-                                &blocks,
-                                tls,
-                                tle,
-                                to_left == 0,
-                                self.page_block_ranges.fragment(to_left),
-                                self.font_size,
-                                self.title_font_scale,
-                                self.reader_bg_color,
-                                self.current_chapter,
-                                self.reader_font_color,
-                                &effective_font_family,
-                                &self.i18n,
-                                &mut clicked_link,
-                                &highlight_ranges,
-                            );
-                        });
-                        let to_right = to_left + 1;
-                        if to_right < self.total_pages {
-                            let (trs, tre) = self
-                                .page_block_ranges
-                                .get(to_right)
-                                .copied()
-                                .map(|(s, e)| (s.min(blocks.len()), e.min(blocks.len())))
-                                .unwrap_or((0, 0));
-                            let right_to_rect = right_rect.translate(to_offset);
-                            ui.allocate_new_ui(UiBuilder::new().max_rect(right_to_rect), |ui| {
-                                let clip = right_to_rect.intersect(page_rect);
-                                ui.set_clip_rect(clip);
-                                ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                                render_content_layout(
-                                    ui,
-                                    h_margin,
-                                    text_width,
-                                    &title,
-                                    &blocks,
-                                    trs,
-                                    tre,
-                                    false,
-                                    self.page_block_ranges.fragment(to_right),
-                                    self.font_size,
-                                    self.title_font_scale,
-                                    self.reader_bg_color,
-                                    self.current_chapter,
-                                    self.reader_font_color,
-                                    &effective_font_family,
-                                    &self.i18n,
-                                    &mut clicked_link,
-                                    &highlight_ranges,
-                                );
-                            });
-                        }
-                    } else {
-                        ui.allocate_new_ui(UiBuilder::new().max_rect(left_rect), |ui| {
-                            render_content_layout(
-                                ui,
-                                h_margin,
-                                text_width,
-                                &title,
-                                &blocks,
-                                block_start,
-                                block_end,
-                                show_title,
-                                if self.scroll_mode {
-                                    None
-                                } else {
-                                    self.page_block_ranges.fragment(self.current_page)
-                                },
-                                self.font_size,
-                                self.title_font_scale,
-                                self.reader_bg_color,
-                                self.current_chapter,
-                                self.reader_font_color,
-                                &effective_font_family,
-                                &self.i18n,
-                                &mut clicked_link,
-                                &highlight_ranges,
-                            );
-                        });
-                        if right_page < self.total_pages {
-                            let (rs, re) =
-                                if let Some(&(s, e)) = self.page_block_ranges.get(right_page) {
-                                    (s.min(blocks.len()), e.min(blocks.len()))
-                                } else {
-                                    (0, 0)
-                                };
-                            ui.allocate_new_ui(UiBuilder::new().max_rect(right_rect), |ui| {
-                                render_content_layout(
-                                    ui,
-                                    h_margin,
-                                    text_width,
-                                    &title,
-                                    &blocks,
-                                    rs,
-                                    re,
-                                    right_page == 0,
-                                    self.page_block_ranges.fragment(right_page),
-                                    self.font_size,
-                                    self.title_font_scale,
-                                    self.reader_bg_color,
-                                    self.current_chapter,
-                                    self.reader_font_color,
-                                    &effective_font_family,
-                                    &self.i18n,
-                                    &mut clicked_link,
-                                    &highlight_ranges,
-                                );
-                            });
-                        }
-                    }
-                    if !is_anim_dual {
-                        let sep_x = page_rect.min.x + col_w + DUAL_COLUMN_GAP / 2.0;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(sep_x, page_rect.top() + 20.0),
-                                egui::pos2(sep_x, page_rect.bottom() - 20.0),
-                            ],
-                            egui::Stroke::new(1.0_f32, Color32::from_gray(80)),
-                        );
-                    }
-                    let page_info = if right_page < self.total_pages {
-                        format!(
-                            "{}-{} / {}",
-                            self.current_page + 1,
-                            right_page + 1,
-                            self.total_pages
-                        )
-                    } else {
-                        format!("{} / {}", self.current_page + 1, self.total_pages)
-                    };
-                    ui.painter().text(
-                        egui::pos2(page_rect.right() - 20.0, page_rect.top() + 8.0),
-                        egui::Align2::RIGHT_TOP,
-                        page_info,
-                        FontId::proportional(13.0),
-                        Color32::GRAY,
-                    );
                 } else {
-                    let is_animating = self.reader_page_animation != "None"
-                        && self.page_anim_progress < 1.0
-                        && (self.page_anim_from != self.page_anim_to
-                            || self.page_anim_cross_chapter);
-
-                    if is_animating {
-                        let t = self.page_anim_progress;
-                        let w = page_rect.width();
-                        let dir = self.page_anim_direction;
-                        let to_offset = egui::vec2(dir * (1.0 - t) * w, 0.0);
-
-                        let to_idx = self.page_anim_to.min(self.total_pages.saturating_sub(1));
-                        let (ts, te) = self
-                            .page_block_ranges
-                            .get(to_idx)
-                            .copied()
-                            .unwrap_or((0, blocks.len()));
-
-                        {
-                            let from_offset = if self.reader_page_animation == "Cover" {
-                                egui::vec2(0.0, 0.0)
-                            } else {
-                                egui::vec2(-dir * t * w, 0.0)
-                            };
-                            if let Some(snap) = &self.page_anim_cross_chapter_snapshot {
-                                let snap_blocks = Arc::clone(&snap.blocks);
-                                let snap_ranges = snap.block_ranges.clone();
-                                let snap_total = snap.total_pages;
-                                let snap_from = snap.from_page;
-                                let snap_title = snap.title.clone();
-                                let snap_chapter = snap.chapter;
-                                let from_idx = snap_from.min(snap_total.saturating_sub(1));
-                                let (fs, fe) = snap_ranges
-                                    .get(from_idx)
-                                    .copied()
-                                    .unwrap_or((0, snap_blocks.len()));
-                                let from_rect = page_rect.translate(from_offset);
-                                ui.allocate_new_ui(UiBuilder::new().max_rect(from_rect), |ui| {
-                                    let clip = from_rect.intersect(page_rect);
-                                    ui.set_clip_rect(clip);
-                                    ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                                    render_content_layout(
-                                        ui,
-                                        h_margin,
-                                        text_width,
-                                        &snap_title,
-                                        &snap_blocks,
-                                        fs.min(snap_blocks.len()),
-                                        fe.min(snap_blocks.len()),
-                                        from_idx == 0,
-                                        snap_ranges.fragment(from_idx),
-                                        self.font_size,
-                                        self.title_font_scale,
-                                        self.reader_bg_color,
-                                        snap_chapter,
-                                        self.reader_font_color,
-                                        &effective_font_family,
-                                        &self.i18n,
-                                        &mut clicked_link,
-                                        &highlight_ranges,
-                                    );
-                                });
-                            } else {
-                                let from_idx =
-                                    self.page_anim_from.min(self.total_pages.saturating_sub(1));
-                                let (fs, fe) = self
-                                    .page_block_ranges
-                                    .get(from_idx)
-                                    .copied()
-                                    .unwrap_or((0, blocks.len()));
-                                let from_rect = page_rect.translate(from_offset);
-                                ui.allocate_new_ui(UiBuilder::new().max_rect(from_rect), |ui| {
-                                    let clip = from_rect.intersect(page_rect);
-                                    ui.set_clip_rect(clip);
-                                    ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                                    render_content_layout(
-                                        ui,
-                                        h_margin,
-                                        text_width,
-                                        &title,
-                                        &blocks,
-                                        fs.min(blocks.len()),
-                                        fe.min(blocks.len()),
-                                        from_idx == 0,
-                                        self.page_block_ranges.fragment(from_idx),
-                                        self.font_size,
-                                        self.title_font_scale,
-                                        self.reader_bg_color,
-                                        self.current_chapter,
-                                        self.reader_font_color,
-                                        &effective_font_family,
-                                        &self.i18n,
-                                        &mut clicked_link,
-                                        &highlight_ranges,
-                                    );
-                                });
-                            }
-
-                            // Cover animation: draw shadow on leading edge of incoming page
-                            if self.reader_page_animation == "Cover" {
-                                let to_rect_pos = page_rect.translate(to_offset);
-                                let shadow_w = 28.0f32;
-                                let steps = 8u32;
-                                for i in 0..steps {
-                                    let sub_w = shadow_w / steps as f32;
-                                    let (sub_x, alpha_val) = if dir > 0.0 {
-                                        let x = to_rect_pos.left() - shadow_w + i as f32 * sub_w;
-                                        let a = ((i + 1) as f32 * 70.0 / steps as f32) as u8;
-                                        (x, a)
-                                    } else {
-                                        let x = to_rect_pos.right() + i as f32 * sub_w;
-                                        let a = ((steps - i) as f32 * 70.0 / steps as f32) as u8;
-                                        (x, a)
-                                    };
-                                    let sub_rect = egui::Rect::from_min_size(
-                                        egui::pos2(sub_x, page_rect.top()),
-                                        egui::vec2(sub_w, page_rect.height()),
-                                    );
-                                    ui.painter().rect_filled(
-                                        sub_rect,
-                                        0.0,
-                                        Color32::from_black_alpha(alpha_val),
-                                    );
-                                }
-                            }
-                        }
-
-                        let to_rect = page_rect.translate(to_offset);
-
-                        ui.allocate_new_ui(UiBuilder::new().max_rect(to_rect), |ui| {
-                            let clip = to_rect.intersect(page_rect);
-                            ui.set_clip_rect(clip);
-                            ui.painter().rect_filled(clip, 0.0, self.reader_bg_color);
-                            render_content_layout(
-                                ui,
-                                h_margin,
-                                text_width,
-                                &title,
-                                &blocks,
-                                ts.min(blocks.len()),
-                                te.min(blocks.len()),
-                                to_idx == 0,
-                                self.page_block_ranges.fragment(to_idx),
-                                self.font_size,
-                                self.title_font_scale,
-                                self.reader_bg_color,
-                                self.current_chapter,
-                                self.reader_font_color,
-                                &effective_font_family,
-                                &self.i18n,
-                                &mut clicked_link,
-                                &highlight_ranges,
-                            );
-                        });
-                    } else {
-                        render_content_layout(
-                            ui,
-                            h_margin,
-                            text_width,
-                            &title,
-                            &blocks,
-                            block_start,
-                            block_end,
-                            show_title,
-                            if self.scroll_mode {
-                                None
-                            } else {
-                                self.page_block_ranges.fragment(self.current_page)
-                            },
-                            self.font_size,
-                            self.title_font_scale,
-                            self.reader_bg_color,
-                            self.current_chapter,
-                            self.reader_font_color,
-                            &effective_font_family,
-                            &self.i18n,
-                            &mut clicked_link,
-                            &highlight_ranges,
-                        );
-                    }
-                    ui.painter().text(
-                        egui::pos2(page_rect.right() - 20.0, page_rect.top() + 8.0),
-                        egui::Align2::RIGHT_TOP,
-                        format!("{} / {}", self.current_page + 1, self.total_pages),
-                        FontId::proportional(13.0),
-                        Color32::GRAY,
-                    );
+                    self.render_flat_pages(ui, page_rect, dual_column, style, &mut clicked_link);
                 }
                 if !curl_consumed_frame
                     && !self.show_sharing_panel
@@ -1282,7 +630,7 @@ impl ReaderApp {
                         });
                         self.pending_restore_block = Some(self.current_block);
                         self.pages_dirty = true;
-                        self.page_curl.clear();
+                        self.cancel_page_turn();
                     }
                 }
             } else if lowered.starts_with("http://")
@@ -1309,7 +657,7 @@ impl ReaderApp {
                     None
                 };
                 if let Some(idx) = target_idx {
-                    // Check if target is a review chapter (娈佃瘎) 鈥?show overlay instead of navigating
+                    // Open review chapters in an overlay.
                     if self
                         .book
                         .as_ref()
@@ -1357,20 +705,10 @@ impl ReaderApp {
                 // a page. Layout/remote restoration must not become a fresh edit.
                 let locator_page = self
                     .page_block_ranges
-                    .iter()
-                    .enumerate()
-                    .filter(|(page, (start, end))| {
-                        *start <= self.current_block
-                            && self.current_block < *end
-                            && (*start != self.current_block
-                                || self
-                                    .page_block_ranges
-                                    .fragment(*page)
-                                    .is_none_or(|f| f.char_offset <= self.current_char_offset))
-                    })
-                    .map(|(page, _)| page)
-                    .next_back();
-                let preserve = (self.last_synced_chapter == Some(self.current_chapter)
+                    .page_at(self.current_block, self.current_char_offset);
+                let preserve = (self
+                    .last_synced
+                    .is_some_and(|p| p.chapter == self.current_chapter)
                     || self.reader_navigation.restored_locator == Some(self.reader_location()))
                     && locator_page.is_some_and(|page| {
                         page >= self.current_page
@@ -1389,7 +727,7 @@ impl ReaderApp {
             return;
         }
 
-        // 鈹€鈹€ Custom text selection state machine 鈹€鈹€
+        // Custom text selection state machine
         let block_galleys: Vec<BlockGalleyEntry> =
             BLOCK_GALLEYS.with(|bg| bg.borrow_mut().drain(..).collect());
 
@@ -1498,7 +836,7 @@ impl ReaderApp {
                         self.clicked_highlight_id = None;
                     }
                 } else {
-                    // Clicked outside any block 鈫?clear everything
+                    // Clicked outside any block → clear everything
                     self.sel_press_origin = None;
                     self.text_selection = None;
                     self.clicked_highlight_id = None;
@@ -1510,7 +848,7 @@ impl ReaderApp {
                 // If we have a pending press origin but no selection yet, check threshold
                 if let Some((origin, block_idx, char_idx)) = self.sel_press_origin {
                     if (pos - origin).length() >= DRAG_THRESHOLD {
-                        // Threshold exceeded 鈫?promote to real selection
+                        // Threshold exceeded → promote to real selection
                         let cur_hit = hit_test(pos).unwrap_or((block_idx, char_idx));
                         self.text_selection = Some(TextSelection {
                             start_block: block_idx,
@@ -1529,7 +867,7 @@ impl ReaderApp {
                             sel.end_block = block_idx;
                             sel.end_char = char_idx;
                         } else {
-                            // Pointer is outside any block 鈥?find the closest block
+                            // Pointer is outside any block, find the closest block
                             // above or below to extend selection
                             let mut best: Option<(usize, usize)> = None;
                             for entry in block_galleys
@@ -1537,7 +875,7 @@ impl ReaderApp {
                                 .filter(|entry| entry.key.chapter == self.current_chapter)
                             {
                                 if pos.y < entry.rect.min.y {
-                                    // Above this block 鈫?first char
+                                    // Above this block → first char
                                     if best
                                         .as_ref()
                                         .is_none_or(|(best_idx, _)| entry.key.block < *best_idx)
@@ -1546,7 +884,7 @@ impl ReaderApp {
                                     }
                                     break;
                                 } else if pos.y > entry.rect.max.y {
-                                    // Below this block 鈫?last char
+                                    // Below this block → last char
                                     let end = entry.galley.text().chars().count();
                                     best = Some((entry.key.block, end));
                                 }
@@ -1572,7 +910,7 @@ impl ReaderApp {
                                 && press_char >= h.start_offset
                                 && press_char < h.end_offset
                         }) {
-                            // Found a highlight under the click 鈫?show note popup
+                            // Found a highlight under the click → show note popup
                             handled_as_highlight = true;
                             self.clicked_highlight_id = Some(hl.id.clone());
                             self.hl_note_just_opened = true;
@@ -1596,7 +934,7 @@ impl ReaderApp {
                             self.text_selection = None;
                         }
                     }
-                    // Plain click on text (no highlight, no drag) 鈫?page turn
+                    // Plain click on text (no highlight, no drag) → page turn
                     let hit_csc_rect = CSC_RECTS
                         .with(|rects| rects.borrow().iter().any(|cr| cr.rect.contains(press_pos)));
                     if !had_clicked_link
@@ -1645,7 +983,7 @@ impl ReaderApp {
             }
         }
 
-        // 鈹€鈹€ Draw selection highlight overlay (blue rectangles) 鈹€鈹€
+        // Draw selection highlight overlay (blue rectangles)
         if let Some(sel) = &self.text_selection {
             let (sb, sc, eb, ec) = sel.normalized_range();
             for entry in block_galleys
@@ -1708,7 +1046,7 @@ impl ReaderApp {
             }
         }
 
-        // 鈹€鈹€ Extract selected text from block galleys 鈹€鈹€
+        // Extract selected text from block galleys
         let selected_text: String = self
             .text_selection
             .as_ref()
@@ -1742,7 +1080,7 @@ impl ReaderApp {
             })
             .unwrap_or_default();
 
-        // 鈹€鈹€ Show floating selection toolbar (when selection finalized) 鈹€鈹€
+        // Show floating selection toolbar (when selection finalized)
         if let Some(sel) = &self.text_selection {
             if !sel.is_dragging && !selected_text.is_empty() && !self.csc_custom_replace_active {
                 let (sb, _, eb, _) = sel.normalized_range();
@@ -1823,7 +1161,7 @@ impl ReaderApp {
                         self.text_selection = None;
                     }
                     SelToolbarResult::CustomReplace => {
-                        // Activate custom replacement popup 鈥?keep selection for reference
+                        // Activate custom replacement popup, keep selection for reference
                         self.csc_custom_replace_buf.clear();
                         self.csc_custom_replace_active = true;
                     }
@@ -1831,7 +1169,7 @@ impl ReaderApp {
             }
         }
 
-        // 鈹€鈹€ Custom CSC replacement popup (ReadWrite mode) 鈹€鈹€
+        // Custom CSC replacement popup (ReadWrite mode)
         if self.csc_custom_replace_active {
             if let Some(sel) = &self.text_selection {
                 let popup_pos = self.sel_toolbar_pos;
@@ -1964,7 +1302,7 @@ impl ReaderApp {
             }
         }
 
-        // 鈹€鈹€ Floating note popup for clicked highlight 鈹€鈹€
+        // Floating note popup for clicked highlight
         if let Some(hl_id) = self.clicked_highlight_id.clone() {
             let popup_pos = self.hl_note_toolbar_pos;
 
@@ -1991,7 +1329,7 @@ impl ReaderApp {
                                 |ui| {
                                     // Delete highlight button
                                     if ui
-                                        .small_button("馃棏")
+                                        .small_button(self.i18n.t("library.delete"))
                                         .on_hover_text(self.i18n.t("context.delete_highlight"))
                                         .clicked()
                                     {
@@ -2075,7 +1413,7 @@ impl ReaderApp {
             }
         }
 
-        // 鈹€鈹€ CSC correction click detection + popup 鈹€鈹€
+        // CSC correction click detection + popup
         {
             // Check if user clicked on a correction rect (ReadWrite mode)
             let any_click = ui.ctx().input(|i| i.pointer.primary_clicked());
@@ -2114,7 +1452,7 @@ impl ReaderApp {
                     .interactable(true)
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            // Info line: original 鈫?corrected (confidence%)
+                            // Info line: original → corrected (confidence%)
                             ui.horizontal(|ui| {
                                 ui.colored_label(Color32::from_rgb(220, 60, 50), &popup.original);
                                 ui.label("→");

@@ -241,7 +241,7 @@ impl NativeCorpus {
         app.current_char_offset = 0;
         app.reader_layout_anchor = None;
         app.pending_restore_block = None;
-        app.reader_render_blocks = None;
+        app.page_transition = None;
         app.css_policy = self.policy();
         app.scripts_enabled = false;
         app.native_applied.clear();

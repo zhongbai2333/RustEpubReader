@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 reader_core = { path = "../core", features = ["keychain", "github-sync"] }
 eframe = "0.31"
+global-hotkey = { version = "0.11", features = ["serde"] }
 rfd = "0.15"
 image = "0.25"
 dirs = "5"
@@ -43,9 +44,13 @@ winres = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-text = "22"
+core-graphics = "0.25"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSOpenGL", "NSResponder", "NSView"] }
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

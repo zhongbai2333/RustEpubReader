@@ -113,4 +113,14 @@ class PaginationPositionTest {
         assertEquals(1, readerColumnCount(600f, false))
         assertEquals(1, readerColumnCount(2560f, true))
     }
+
+    @Test fun chapterHandoffUsesActualColumnCountAndIgnoresTheOldSlot() {
+        assertEquals(3..3, visiblePageRange(4, 1, 20, -1))
+        assertEquals(2..3, visiblePageRange(4, 2, 20, -1))
+        assertEquals(4..4, visiblePageRange(5, 2, 20, -1))
+        assertEquals(0..1, visiblePageRange(5, 2, -1, 1))
+        assertEquals(2..3, visiblePageRange(5, 2, 1, 0))
+        assertEquals(IntRange.EMPTY, visiblePageRange(0, 2, 0, -1))
+        assertEquals(IntRange.EMPTY, visiblePageRange(1, 1, 1, 0))
+    }
 }

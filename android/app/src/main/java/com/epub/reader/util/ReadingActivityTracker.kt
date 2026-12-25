@@ -11,8 +11,6 @@ import java.util.TimeZone
 /** Counts observed active intervals; sleep/background gaps are never inferred as reading. */
 class ReadingActivityTracker(private val root: String) {
     var foreground = false
-    var enabled = false
-    var blocked = false
     private var book: String? = null
     private var session = UUID.randomUUID().toString()
     private val clock = ObservedActivityClock(SystemClock.elapsedRealtime())
@@ -24,10 +22,10 @@ class ReadingActivityTracker(private val root: String) {
         if (response == null || !JSONObject(response).optBoolean("ok")) android.util.Log.e("ReadingActivity", "Activity save failed")
     }; worker.cancel() } }
     fun touch() { clock.touch(SystemClock.elapsedRealtime()) }
-    fun sample(id: String?, audible: Boolean) {
+    fun sample(id: String?, pageVisible: Boolean, audible: Boolean) {
         val now = SystemClock.elapsedRealtime()
         if (id != book) { flush(); book=id; session=UUID.randomUUID().toString(); clock.reset(now); saved.fill(0) }
-        val changed=clock.sample(now,id!=null && foreground && enabled && !blocked,id!=null && audible)
+        val changed = clock.sample(now, id != null && foreground && pageVisible, id != null && audible)
         if (changed || clock.totals.indices.any { clock.totals[it]/1000-saved[it]>=15 }) flush()
     }
     fun pause() {clock.stop(SystemClock.elapsedRealtime());flush()}

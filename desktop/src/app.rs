@@ -33,13 +33,21 @@ type FontDiscoveryResult = Arc<
         )>,
     >,
 >;
-pub(crate) type TtsAudioResultSlot = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
+pub(crate) type TtsAudioResultSlot =
+    Arc<Mutex<Option<Result<msedge_tts::tts::client::SynthesizedAudio, String>>>>;
 
-type PendingBookOpen = (
-    String,
-    Option<usize>,
-    std::sync::mpsc::Receiver<Result<(EpubBook, Option<String>), String>>,
-);
+pub(crate) struct PendingBookOpen {
+    path: String,
+    chapter: Option<usize>,
+    result: std::sync::mpsc::Receiver<Result<(EpubBook, Option<String>), String>>,
+    cancel: reader_core::open_operation::Cancellation,
+}
+
+impl Drop for PendingBookOpen {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 fn extend_unique_font_chain(target: &mut Vec<String>, fonts: impl IntoIterator<Item = String>) {
     for font in fonts {
@@ -379,6 +387,9 @@ impl TextSelection {
 }
 
 pub struct ReaderApp {
+    pub(crate) floating_style: crate::ui::floating::FloatingStyle,
+    pub(crate) floating: Option<crate::ui::floating::FloatingReader>,
+    pub(crate) speech_duration: Option<std::time::Duration>,
     pub reading_service: Option<crate::ui::reading_services::ServicePanel>,
     pub pending_batch_import: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     pub(crate) scripts_enabled: bool,
@@ -393,15 +404,12 @@ pub struct ReaderApp {
     pub book: Option<EpubBook>,
     pub book_path: Option<String>,
     pub current_book_hash: Option<String>,
-    pub last_synced_chapter: Option<usize>,
-    pub last_synced_block: Option<usize>,
-    pub(crate) last_synced_char_offset: Option<usize>,
+    pub(crate) last_synced: Option<reader_core::library::ReaderLocation>,
     pub current_chapter: usize,
     pub current_block: usize,
     pub(crate) current_char_offset: usize,
     pub pending_restore_block: Option<usize>,
-    pub position_save_due: Option<std::time::Instant>,
-    pub position_save_modified_ms: u64,
+    pub(crate) pending_position: Option<crate::ui::sync_updates::PendingPosition>,
     pub font_size: f32,
     pub dark_mode: bool,
     pub appearance_linkage: reader_core::appearance::AppearanceLinkage,
@@ -433,9 +441,7 @@ pub struct ReaderApp {
     pub scroll_to_top: bool,
     pub error_msg: Option<String>,
     pub view: AppView,
-    pub pending_book_open: Option<PendingBookOpen>,
-    pub(crate) pending_open_cancel: Option<reader_core::open_operation::Cancellation>,
-    pub opening_started: Option<std::time::Instant>,
+    pub(crate) pending_book_open: Option<PendingBookOpen>,
     pub(crate) book_presentation: crate::ui::book_presentation::BookPresentation,
     pub category_ui: crate::ui::categories::CategoryUi,
     pub library_manage: bool,
@@ -452,19 +458,13 @@ pub struct ReaderApp {
     pub(crate) continuous_scroll: ContinuousScrollState,
     pub current_page: usize,
     pub total_pages: usize,
-    pub(crate) reader_render_blocks: Option<(usize, Arc<Vec<reader_core::epub::ContentBlock>>)>,
     pub page_block_ranges: crate::ui::reader_pagination::PageRanges,
     pub pages_dirty: bool,
     pub cover_textures: HashMap<String, Option<egui::TextureHandle>>,
     pub(crate) shelf_covers: crate::ui::shelf_covers::ShelfCovers,
     pub last_avail_width: f32,
     pub last_avail_height: f32,
-    pub page_anim_from: usize,
-    pub page_anim_to: usize,
-    pub page_anim_progress: f32,
-    pub page_anim_direction: f32,
-    pub page_anim_cross_chapter: bool,
-    pub page_anim_cross_chapter_snapshot: Option<CrossChapterSnapshot>,
+    pub(crate) page_transition: Option<crate::ui::reader_pages::PageTransition>,
     pub(crate) reader_layout_anchor: Option<(usize, usize)>,
     pub(crate) panel_reflow_anchor: Option<(usize, usize)>,
     pub(crate) page_curl: crate::ui::curl_reader::PageCurlState,
@@ -504,9 +504,7 @@ pub struct ReaderApp {
     pub pairing_dialog_pin: String,
     pub sharing_status: Arc<Mutex<String>>,
     pub server_stop_flag: Arc<AtomicBool>,
-    /// Held to keep the discovery listener thread alive.
-    #[allow(dead_code)]
-    pub discovery_stop_flag: Arc<AtomicBool>,
+    discovery_stop_flag: Arc<AtomicBool>,
     pub discovered_peers: Arc<Mutex<Vec<DiscoveredPeer>>>,
     pub pending_sync_updates: Arc<Mutex<Vec<reader_core::sharing::CommittedProgress>>>,
     pub pending_library_reload: Arc<AtomicBool>,
@@ -555,14 +553,9 @@ pub struct ReaderApp {
     pub share_paths: Vec<String>,
     pub share_mode: reader_core::export::ExportMode,
     pub rename_book: Option<(String, String)>,
-    #[allow(dead_code)]
-    pub export_book_id: Option<String>,
     // ── Stats ──
     pub show_stats: bool,
     pub activity: crate::ui::stats::DesktopActivity,
-    // ── Auto-scroll ──
-    #[allow(dead_code)]
-    pub auto_scroll: bool,
     pub auto_scroll_speed: f32,
     // ── Library export ──
     pub export_library_path: Option<String>,
@@ -702,16 +695,6 @@ impl UpdateState {
     }
 }
 
-#[derive(Clone)]
-pub struct CrossChapterSnapshot {
-    pub chapter: usize,
-    pub blocks: Arc<Vec<reader_core::epub::ContentBlock>>,
-    pub block_ranges: crate::ui::reader_pagination::PageRanges,
-    pub total_pages: usize,
-    pub from_page: usize,
-    pub title: String,
-}
-
 pub type TxtConvertSlot = Arc<Mutex<Option<Result<reader_core::txt::ConvertResult, String>>>>;
 
 #[derive(Clone, Default)]
@@ -832,15 +815,12 @@ impl ReaderApp {
             css_policy: Default::default(),
             book_path: None,
             current_book_hash: None,
-            last_synced_chapter: None,
-            last_synced_block: None,
-            last_synced_char_offset: None,
+            last_synced: None,
             current_chapter: 0,
             current_block: 0,
             current_char_offset: 0,
             pending_restore_block: None,
-            position_save_due: None,
-            position_save_modified_ms: 0,
+            pending_position: None,
             font_size: 16.0,
             dark_mode: true,
             appearance_linkage: Default::default(),
@@ -873,8 +853,6 @@ impl ReaderApp {
             error_msg: library_error,
             view: AppView::Library,
             pending_book_open: None,
-            pending_open_cancel: None,
-            opening_started: None,
             book_presentation: Default::default(),
             category_ui: Default::default(),
             library_manage: false,
@@ -891,24 +869,21 @@ impl ReaderApp {
             continuous_scroll: ContinuousScrollState::default(),
             current_page: 0,
             total_pages: 0,
-            reader_render_blocks: None,
             page_block_ranges: Default::default(),
             pages_dirty: true,
             cover_textures: HashMap::new(),
             shelf_covers: Default::default(),
             last_avail_width: 0.0,
             last_avail_height: 0.0,
-            page_anim_from: 0,
-            page_anim_to: 0,
-            page_anim_progress: 1.0,
-            page_anim_direction: 1.0,
-            page_anim_cross_chapter: false,
-            page_anim_cross_chapter_snapshot: None,
+            page_transition: None,
             reader_layout_anchor: None,
             panel_reflow_anchor: None,
             page_curl: Default::default(),
             reader_chrome: Default::default(),
             reader_navigation: Default::default(),
+            floating_style: Default::default(),
+            floating: None,
+            speech_duration: None,
             is_dual_column: false,
             force_single_column: false,
             paging_page_rect: None,
@@ -986,12 +961,9 @@ impl ReaderApp {
             share_paths: Vec::new(),
             share_mode: reader_core::export::ExportMode::Original,
             rename_book: None,
-            export_book_id: None,
             // Stats
             show_stats: false,
             activity: Default::default(),
-            // Auto-scroll
-            auto_scroll: false,
             auto_scroll_speed: 30.0,
             export_library_path: None,
             text_selection: None,
@@ -1153,39 +1125,6 @@ impl ReaderApp {
 }
 
 impl ReaderApp {
-    pub fn trigger_page_animation_to(&mut self, target_page: usize, direction: f32) {
-        if self.reader_page_animation == "Realistic" && !self.scroll_mode {
-            self.request_curl_turn(direction >= 0., Some(target_page));
-            return;
-        }
-        let page_changed = target_page != self.current_page;
-        if self.reader_page_animation == "None"
-            || self.scroll_mode
-            || target_page == self.current_page
-        {
-            self.current_page = target_page;
-            self.page_anim_progress = 1.0;
-            self.page_anim_from = target_page;
-            self.page_anim_to = target_page;
-            if page_changed {
-                self.tts_detach_view();
-            }
-            return;
-        }
-
-        self.page_anim_from = self.current_page;
-        self.page_anim_to = target_page;
-        self.page_anim_direction = if direction == 0.0 {
-            1.0
-        } else {
-            direction.signum()
-        };
-        self.page_anim_progress = 0.0;
-        self.page_anim_cross_chapter = false;
-        self.current_page = target_page;
-        self.tts_detach_view();
-    }
-
     pub fn ensure_reader_bg_texture(&mut self, ctx: &egui::Context) {
         if self.reader_bg_texture.is_some() {
             return;
@@ -1237,60 +1176,41 @@ impl ReaderApp {
     }
 
     pub fn next_chapter(&mut self) {
-        let total = self.total_chapters();
-        if total > 0 && self.current_chapter < total - 1 {
-            self.current_chapter += 1;
-            self.scroll_to_top = true;
-            self.pages_dirty = true;
-            self.current_page = 0;
-            self.current_block = 0;
-            self.current_char_offset = 0;
-            self.pending_restore_block = None;
-            self.position_save_modified_ms = reader_core::now_millis();
-            self.position_save_due = Some(std::time::Instant::now());
-            if let Err(error) = self.flush_reading_position_for_backup() {
-                self.error_msg = Some(error);
-            }
-            // Trigger CSC for this chapter + prefetch prev & next
-            self.csc_trigger_chapter(self.current_chapter);
-            if self.current_chapter > 0 {
-                self.csc_trigger_chapter(self.current_chapter - 1);
-            }
-            if self.current_chapter + 1 < total {
-                self.csc_trigger_chapter(self.current_chapter + 1);
-            }
-            // Check if user should be prompted to contribute
-            self.csc_check_contribution_prompt();
-            self.tts_detach_view();
+        if self.current_chapter + 1 < self.total_chapters() {
+            self.move_to_adjacent_chapter(self.current_chapter + 1);
         }
     }
 
     pub fn prev_chapter(&mut self) {
         if self.current_chapter > 0 {
-            self.current_chapter -= 1;
-            self.scroll_to_top = true;
-            self.pages_dirty = true;
-            self.current_page = 0;
-            self.current_block = 0;
-            self.current_char_offset = 0;
-            self.pending_restore_block = None;
-            self.position_save_modified_ms = reader_core::now_millis();
-            self.position_save_due = Some(std::time::Instant::now());
-            if let Err(error) = self.flush_reading_position_for_backup() {
-                self.error_msg = Some(error);
-            }
-            // Trigger CSC for this chapter + prefetch prev & next
-            let total = self.total_chapters();
-            self.csc_trigger_chapter(self.current_chapter);
-            if self.current_chapter > 0 {
-                self.csc_trigger_chapter(self.current_chapter - 1);
-            }
-            if self.current_chapter + 1 < total {
-                self.csc_trigger_chapter(self.current_chapter + 1);
-            }
-            // Check if user should be prompted to contribute
-            self.csc_check_contribution_prompt();
-            self.tts_detach_view();
+            self.move_to_adjacent_chapter(self.current_chapter - 1);
+        }
+    }
+
+    fn move_to_adjacent_chapter(&mut self, chapter: usize) {
+        self.page_transition = None;
+        self.current_chapter = chapter;
+        self.scroll_to_top = true;
+        self.pages_dirty = true;
+        self.current_page = 0;
+        self.current_block = 0;
+        self.current_char_offset = 0;
+        self.pending_restore_block = None;
+        self.save_position_now();
+        self.csc_trigger_window();
+        // Check if user should be prompted to contribute
+        self.csc_check_contribution_prompt();
+        self.tts_detach_view();
+    }
+
+    pub(crate) fn csc_trigger_window(&mut self) {
+        let ch = self.current_chapter;
+        self.csc_trigger_chapter(ch);
+        if ch > 0 {
+            self.csc_trigger_chapter(ch - 1);
+        }
+        if ch + 1 < self.total_chapters() {
+            self.csc_trigger_chapter(ch + 1);
         }
     }
 
@@ -1347,7 +1267,6 @@ impl ReaderApp {
     /// Skips if mode is None, engine not ready, or chapter already cached.
     pub fn csc_trigger_chapter(&mut self, chapter_idx: usize) {
         use reader_core::csc::CorrectionMode;
-        use reader_core::epub::ContentBlock;
 
         if self.csc_mode == CorrectionMode::None {
             return;
@@ -1355,7 +1274,7 @@ impl ReaderApp {
         // Check engine is loaded
         {
             let guard = self.csc_engine.lock().unwrap();
-            if guard.is_none() || !guard.as_ref().unwrap().is_ready() {
+            if guard.as_ref().is_none_or(|engine| !engine.is_ready()) {
                 return;
             }
         }
@@ -1372,17 +1291,8 @@ impl ReaderApp {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, block)| {
-                        let spans = match block {
-                            ContentBlock::Paragraph { spans, .. } => spans,
-                            ContentBlock::Heading { spans, .. } => spans,
-                            _ => return None,
-                        };
-                        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-                        if text.trim().is_empty() {
-                            None
-                        } else {
-                            Some((i, text))
-                        }
+                        let text = block.source_text();
+                        (!text.trim().is_empty()).then_some((i, text))
                     })
                     .collect()
             } else {
@@ -1421,158 +1331,6 @@ impl ReaderApp {
                         .insert((result.chapter, block_idx), corrections);
                 }
             }
-        }
-    }
-
-    /// Save current book_config to disk.
-    #[allow(dead_code)]
-    pub fn save_book_config(&mut self) {
-        if let Some(cfg) = &mut self.book_config {
-            if let Err(error) = cfg.save(&self.data_dir) {
-                self.error_msg = Some(error.to_string());
-            };
-        }
-    }
-
-    /// Capture a snapshot of the current chapter state for cross-chapter animation.
-    pub fn capture_cross_chapter_snapshot(&mut self) {
-        if self.scroll_mode || self.reader_page_animation == "None" {
-            return;
-        }
-        if let Some(book) = &self.book {
-            if let Some(ch) = book.chapters.get(self.current_chapter) {
-                self.page_anim_cross_chapter_snapshot = Some(CrossChapterSnapshot {
-                    chapter: self.current_chapter,
-                    blocks: Arc::new(ch.blocks.clone()),
-                    block_ranges: self.page_block_ranges.clone(),
-                    total_pages: self.total_pages,
-                    from_page: self.current_page,
-                    title: ch.title.clone(),
-                });
-            }
-        }
-    }
-
-    /// Begin a cross-chapter animation after chapter change.
-    pub fn start_cross_chapter_animation(&mut self, direction: f32) {
-        if self.scroll_mode || self.reader_page_animation == "None" {
-            return;
-        }
-        self.page_anim_cross_chapter = true;
-        self.page_anim_from = 0;
-        self.page_anim_to = if direction < 0.0 { usize::MAX } else { 0 };
-        self.page_anim_progress = 0.0;
-        self.page_anim_direction = direction;
-    }
-
-    pub fn next_page(&mut self) {
-        if self.reader_page_animation == "Realistic" && !self.scroll_mode {
-            self.request_curl_turn(true, None);
-            return;
-        }
-        if self.current_page + 1 < self.total_pages {
-            self.trigger_page_animation_to(self.current_page + 1, 1.0);
-        } else {
-            self.capture_cross_chapter_snapshot();
-            self.next_chapter();
-            self.start_cross_chapter_animation(1.0);
-        }
-    }
-
-    pub(crate) fn schedule_position_save_at(
-        &mut self,
-        chapter: usize,
-        block: usize,
-        char_offset: usize,
-    ) {
-        if self.current_chapter != chapter
-            || self.current_block != block
-            || self.current_char_offset != char_offset
-        {
-            self.current_chapter = chapter;
-            self.current_block = block;
-            self.current_char_offset = char_offset;
-            self.position_save_modified_ms = reader_core::now_millis();
-            self.position_save_due =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
-        }
-    }
-
-    pub(crate) fn flush_reading_position_for_backup(&mut self) -> Result<(), String> {
-        if let Some(due) = self.position_save_due.take() {
-            if let Err(error) = self.persist_reading_position() {
-                self.position_save_due = Some(due);
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-    fn flush_reading_position_if_due(&mut self) {
-        let Some(due) = self.position_save_due else {
-            return;
-        };
-        if std::time::Instant::now() < due {
-            return;
-        }
-        self.position_save_due = None;
-        if let Err(error) = self.persist_reading_position() {
-            self.error_msg = Some(error);
-        }
-    }
-    fn persist_reading_position(&mut self) -> Result<(), String> {
-        self.record_outgoing_progress();
-        let Some(path) = self.book_path.clone() else {
-            return Ok(());
-        };
-        if let Some(record) = self
-            .current_book_hash
-            .clone()
-            .and_then(|hash| self.cloud_stored_progress(&hash))
-        {
-            // A delayed viewport flush must publish the same selected revision, not invent another.
-            if (
-                record.progress.chapter,
-                record.progress.block,
-                record.progress.char_offset,
-            ) == (
-                self.current_chapter,
-                self.current_block,
-                self.current_char_offset,
-            ) {
-                self.library
-                    .apply_versioned_position(&self.data_dir, &path, &record)?;
-            }
-        } else if self.current_book_hash.is_none() {
-            let title = self
-                .book
-                .as_ref()
-                .and_then(|b| b.chapters.get(self.current_chapter))
-                .map(|c| c.title.clone());
-            self.library.apply_position_at(
-                &self.data_dir,
-                &path,
-                self.current_chapter,
-                title,
-                self.current_block,
-                self.current_char_offset,
-                self.position_save_modified_ms,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn prev_page(&mut self) {
-        if self.reader_page_animation == "Realistic" && !self.scroll_mode {
-            self.request_curl_turn(false, None);
-            return;
-        }
-        if self.current_page > 0 {
-            self.trigger_page_animation_to(self.current_page - 1, -1.0);
-        } else if self.current_chapter > 0 {
-            self.capture_cross_chapter_snapshot();
-            self.prev_chapter();
-            self.current_page = usize::MAX;
-            self.start_cross_chapter_animation(-1.0);
         }
     }
 
@@ -1777,17 +1535,19 @@ impl ReaderApp {
 
 impl Drop for ReaderApp {
     fn drop(&mut self) {
-        if let Some(cancel) = self.pending_open_cancel.take() {
-            cancel.cancel();
+        self.discovery_stop_flag.store(true, Ordering::SeqCst);
+        self.server_stop_flag.store(true, Ordering::SeqCst);
+        if let Some(open) = &self.pending_book_open {
+            open.cancel.cancel();
         }
         if !self.backup.busy()
             && !self
                 .reader_navigation
                 .pending_remote_from(self.reader_location())
             && self.book_path.is_some()
-            && self.position_save_due.is_some()
+            && self.pending_position.is_some()
         {
-            if let Err(error) = self.flush_reading_position_for_backup() {
+            if let Err(error) = self.flush_reading_position() {
                 eprintln!("Cannot flush reading position: {error}");
             }
         }
@@ -1801,6 +1561,13 @@ impl Drop for ReaderApp {
 }
 
 impl eframe::App for ReaderApp {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.floating.is_some() {
+            [0.; 4]
+        } else {
+            self.reader_bg_color.to_normalized_gamma_f32()
+        }
+    }
     #[cfg(any(debug_assertions, feature = "performance-checks"))]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(feature = "performance-checks")]
@@ -1856,7 +1623,6 @@ impl eframe::App for ReaderApp {
         self.github_poll_device_code();
         self.github_poll_token();
         self.github_poll_token_result();
-        self.record_outgoing_progress();
         self.cloud_poll(ctx);
         self.poll_annotation_export(ctx);
         self.poll_backup(ctx);
@@ -1976,10 +1742,9 @@ impl eframe::App for ReaderApp {
             self.show_sharing_panel = false;
             self.open_sync(1);
         }
-        if self.view != AppView::Reader
-            || self.scroll_mode
-            || self.reader_page_animation != "Realistic"
-        {
+        if self.view != AppView::Reader || self.scroll_mode {
+            self.cancel_page_turn();
+        } else if self.reader_page_animation != "Realistic" {
             self.page_curl.clear();
         }
         if self.view != AppView::Reader {
@@ -2254,6 +2019,35 @@ impl eframe::App for ReaderApp {
             ctx.request_repaint();
         }
 
+        #[cfg(debug_assertions)]
+        let floating_preview = std::env::args().any(|a| a == "--ui-preview")
+            && std::env::args().any(|a| a == "--floating-preview");
+        #[cfg(debug_assertions)]
+        if floating_preview
+            && !ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new("floating_opened"))
+                    .unwrap_or(false)
+            })
+            && self.book.is_some()
+            && self.view == AppView::Reader
+            && !self.defer_custom_font_for_frame
+            && self.floating.is_none()
+        {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("floating_opened"), true));
+            self.open_floating(ctx);
+        }
+        if self.floating.is_some() {
+            let previous = self.floating_style;
+            self.render_floating(ctx);
+            if self.floating_style.hide_key != previous.hide_key {
+                self.save_changed_settings();
+            }
+            #[cfg(debug_assertions)]
+            if floating_preview {
+                self.capture_appearance_preview(ctx);
+            }
+            return;
+        }
         self.handle_reader_shortcuts(ctx);
 
         if let Some(err) = self.error_msg.clone() {
@@ -2308,7 +2102,7 @@ impl eframe::App for ReaderApp {
         let panels_moving = crate::ui::design::panels_animating(ctx);
         if panels_moving && self.panel_reflow_anchor.is_none() {
             self.panel_reflow_anchor = Some((self.current_chapter, self.current_block));
-            self.page_curl.clear();
+            self.cancel_page_turn();
         }
         egui::CentralPanel::default()
             .frame(if self.view == AppView::Reader {
@@ -2359,7 +2153,9 @@ impl eframe::App for ReaderApp {
         self.render_reader_introduction(ctx);
         self.render_backup(ctx);
         #[cfg(debug_assertions)]
-        self.capture_appearance_preview(ctx);
+        if !floating_preview {
+            self.capture_appearance_preview(ctx);
+        }
         #[cfg(feature = "performance-checks")]
         if let Some(mut probe) = self.reader_performance.take() {
             if !probe.tick(self, ctx, performance_frame.elapsed().as_secs_f64() * 1000.) {
@@ -2385,6 +2181,12 @@ impl eframe::App for ReaderApp {
             self.reader_navigation
                 .finish_frame(ctx, rect, self.reader_bg_texture.clone());
         }
+        self.save_changed_settings();
+    }
+}
+
+impl ReaderApp {
+    fn save_changed_settings(&mut self) {
         let settings = AppSettings::from_app(self);
         if self.last_saved_settings.as_ref() != Some(&settings) {
             if let Err(error) = settings.save(&self.data_dir) {
@@ -2409,8 +2211,12 @@ mod first_reader_preferences_tests {
         let mut app = ReaderApp::from_data_dir(dir.path().to_string_lossy().into());
         let token = reader_core::open_operation::Cancellation::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pending_book_open = Some(("cancelled.epub".into(), None, rx));
-        app.pending_open_cancel = Some(token.clone());
+        app.pending_book_open = Some(PendingBookOpen {
+            path: "cancelled.epub".into(),
+            chapter: None,
+            result: rx,
+            cancel: token.clone(),
+        });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let result = token.run(|| {
@@ -2435,7 +2241,6 @@ mod first_reader_preferences_tests {
         worker.join().unwrap();
         app.poll_book_open();
         assert!(app.pending_book_open.is_none());
-        assert!(app.pending_open_cancel.is_none());
         assert!(app.book.is_none());
         assert!(app.view == AppView::Library);
     }
@@ -2633,7 +2438,7 @@ mod reading_navigation_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = ReaderApp::from_data_dir(dir.path().to_string_lossy().into_owned());
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../ios/Tests/fixtures/native-reading-modes.epub");
+            .join("../core/tests/fixtures/native-reading-modes.epub");
         app.finish_book_open(
             source.to_str().unwrap(),
             Some(19),
@@ -2663,6 +2468,81 @@ mod reading_navigation_tests {
             .unwrap();
         (dir, app, notice)
     }
+    #[test]
+    fn registration_failure_ends_the_open_without_replacing_the_reader() {
+        let (dir, mut app, notice) = queued_fixture();
+        let before = app.reader_location();
+        let path = dir
+            .path()
+            .join("removed.epub")
+            .to_string_lossy()
+            .into_owned();
+        let parsed = EpubBook::open(&notice.path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.begin_book_presentation(&path);
+        app.pending_book_open = Some(PendingBookOpen {
+            path,
+            chapter: None,
+            result: rx,
+            cancel: Default::default(),
+        });
+        tx.send(Ok((parsed, None))).unwrap();
+        app.poll_book_open();
+        assert!(app.error_msg.is_some());
+        assert!(app.pending_book_open.is_none());
+        assert!(app.book_presentation.is_closing());
+        assert_eq!(app.book_path.as_deref(), Some(notice.path.as_str()));
+        assert_eq!(app.reader_location(), before);
+    }
+
+    #[test]
+    fn failed_autosave_retries_the_same_revision_after_storage_recovers() {
+        let (dir, mut app, notice) = queued_fixture();
+        let backup = reader_core::storage::backup_path(&dir.path().join("library.json"));
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        app.schedule_position_save_at(19, 3, 37);
+        app.save_position_now();
+        assert!(app.error_msg.is_some());
+        assert!(app.pending_position.is_some());
+        let selected = app
+            .cloud_stored_progress(&notice.record.progress.book_hash)
+            .unwrap();
+        std::fs::remove_dir(&backup).unwrap();
+        app.flush_reading_position().unwrap();
+        let entry = &Library::load_from(&app.data_dir).unwrap().books[0];
+        assert_eq!(entry.location(), app.reader_location());
+        assert_eq!(
+            Library::read_book_config(&app.data_dir, &entry.id)
+                .unwrap()
+                .reading_version(),
+            Some(selected.version)
+        );
+        assert!(app.pending_position.is_none());
+    }
+
+    #[test]
+    fn newer_remote_notice_at_the_visible_location_cancels_a_pending_jump() {
+        let (_dir, mut app, mut notice) = queued_fixture();
+        let at = app.reader_location();
+        app.pending_sync_updates
+            .lock()
+            .unwrap()
+            .push(notice.clone());
+        app.poll_received_progress();
+        assert!(app.reader_navigation.pending_remote_from(at));
+        notice.record.version.modified_ms += 1;
+        notice.record.progress.chapter = at.chapter;
+        notice.record.progress.block = at.block;
+        notice.record.progress.char_offset = at.char_offset;
+        app.pending_sync_updates.lock().unwrap().push(notice);
+        app.poll_received_progress();
+        assert!(!app.reader_navigation.pending_remote_from(at));
+        app.poll_reader_navigation();
+        assert_eq!(app.reader_location(), at);
+        assert!(app.reader_navigation.history.is_empty());
+    }
+
     #[test]
     fn reopening_normalizes_an_out_of_range_legacy_chapter_without_resetting_valid_locations() {
         let (_dir, mut app, notice) = queued_fixture();
@@ -2720,14 +2600,14 @@ mod reading_navigation_tests {
             }
         );
         assert!(app.reader_navigation.history.is_empty());
-        app.flush_reading_position_for_backup().unwrap();
+        app.flush_reading_position().unwrap();
         assert_eq!(app.library.books[0].last_char_offset, 37);
     }
     #[test]
     fn closing_an_unchanged_viewport_does_not_overwrite_an_inflight_committed_remote_edit() {
         let (dir, app, notice) = queued_fixture();
         let root = dir.path().to_str().unwrap();
-        assert!(app.position_save_due.is_none());
+        assert!(app.pending_position.is_none());
         drop(app);
         let library = reader_core::library::Library::load_from(root).unwrap();
         assert_eq!(
@@ -2748,7 +2628,7 @@ mod reading_navigation_tests {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().to_string_lossy().into_owned();
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../ios/Tests/fixtures/native-reading-modes.epub");
+            .join("../core/tests/fixtures/native-reading-modes.epub");
         let path = source.to_str().unwrap();
         let mut app = ReaderApp::from_data_dir(data.clone());
         app.finish_book_open(path, Some(19), Ok((EpubBook::open(path).unwrap(), None)));
@@ -2778,12 +2658,13 @@ mod reading_navigation_tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(app.reader_location(), target);
-        assert_eq!(app.last_synced_char_offset, Some(3));
+        assert_eq!(app.last_synced, Some(target));
         assert_eq!(app.reader_navigation.history.len(), 1);
         assert_eq!(app.reader_navigation.history[0].location, origin);
         assert!(app.reader_navigation.history[0].page.contains('3'));
         app.load_reader_navigation();
         assert_eq!(app.reader_navigation.history[0].location, origin);
+        let point = app.reader_navigation.history[0].clone();
         app.navigate_reader(origin, NavigationKind::Return);
         for _ in 0..500 {
             app.poll_reader_navigation();
@@ -2793,6 +2674,9 @@ mod reading_navigation_tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(app.reader_location(), origin);
+        assert!(app.reader_navigation.history.is_empty());
+        app.reader_navigation.history.push(point);
+        app.navigate_reader(origin, NavigationKind::Return);
         assert!(app.reader_navigation.history.is_empty());
         app.navigate_reader(target, NavigationKind::Remote);
         app.schedule_position_save_at(19, 3, 45);

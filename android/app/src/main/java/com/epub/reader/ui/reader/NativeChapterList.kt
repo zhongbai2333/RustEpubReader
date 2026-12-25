@@ -6,6 +6,7 @@ import com.zhongbai233.epub.reader.model.*
 internal class NativeChapterList(
     private val source: List<Chapter>,
     private val presentations: Map<Int, NativePresentation>,
+    private val loadPresentation: ((Int) -> NativePresentation)? = null,
 ) : AbstractList<Chapter>() {
     val publicationKey = ChapterListIdentity(source)
     private val styled = object : LinkedHashMap<Int, Chapter>(8, 0.75f, true) {
@@ -15,7 +16,7 @@ internal class NativeChapterList(
     override val size get() = source.size
     override fun get(index: Int): Chapter = synchronized(styled) { styled.getOrPut(index) {
         val chapter=source[index]
-        val styles=presentations[index]?.styles ?: return@getOrPut chapter
+        val styles=(presentations[index] ?: loadPresentation?.invoke(index))?.styles ?: return@getOrPut chapter
         chapter.copy(blocks=chapter.blocks.mapIndexed { i,block ->
             val text=when(block) {
                 is ContentBlock.Paragraph -> block.spans.joinToString(""){it.text}

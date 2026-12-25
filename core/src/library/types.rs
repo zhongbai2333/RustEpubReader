@@ -106,7 +106,34 @@ pub struct BookSettings {
     pub theme_override: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReaderLocation {
+    pub chapter: usize,
+    pub block: usize,
+    pub char_offset: usize,
+}
+
+impl BookEntry {
+    pub fn location(&self) -> ReaderLocation {
+        ReaderLocation {
+            chapter: self.last_chapter,
+            block: self.last_block,
+            char_offset: self.last_char_offset,
+        }
+    }
+}
+
+impl crate::sharing::ProgressEntry {
+    pub fn location(&self) -> ReaderLocation {
+        ReaderLocation {
+            chapter: self.chapter,
+            block: self.block,
+            char_offset: self.char_offset,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct BookConfig {
     #[serde(
         default,

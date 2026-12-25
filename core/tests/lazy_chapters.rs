@@ -61,7 +61,7 @@ fn lazy_catalogue_and_bodies_match_existing_coordinates_styles_and_media() {
 #[test]
 fn moving_archive_preserves_unloaded_resources_and_eviction_reloads_correctly() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../ios/Tests/fixtures/native-reading-modes.epub");
+        .join("tests/fixtures/native-reading-modes.epub");
     let dir = tempfile::tempdir().unwrap();
     let before = dir.path().join("before.epub");
     let after = dir.path().join("after.epub");

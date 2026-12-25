@@ -16,6 +16,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+READING_MODES_EPUB = ROOT / "core/tests/fixtures/native-reading-modes.epub"
 ANDROID_PACKAGE = "local.reader.columns"
 CASES = {
     "single-column": "single-column-verification.json",
@@ -166,7 +167,7 @@ def ios_selection_manifest(args):
     with (args.app / "Info.plist").open("rb") as stream:
         environment["READER_UI_TARGET_BUNDLE"] = plistlib.load(stream)["CFBundleIdentifier"]
     for key, fixture in (("READER_SELECTION_EPUB_BASE64", ROOT / "core/tests/fixtures/native-typography.epub"),
-                         ("READER_NAVIGATION_EPUB_BASE64", ROOT / "ios/Tests/fixtures/native-reading-modes.epub")):
+                         ("READER_NAVIGATION_EPUB_BASE64", READING_MODES_EPUB)):
         environment[key] = base64.b64encode(fixture.read_bytes()).decode("ascii")
     def absolute_products(value):
         if isinstance(value, str):
@@ -754,7 +755,7 @@ def android(args):
 
 
 def android_checks(args, device):
-    fixture = ROOT / "ios/Tests/fixtures/native-reading-modes.epub"
+    fixture = READING_MODES_EPUB
     remote = "/data/local/tmp/reader-runtime.epub"
     device("push", str(fixture), remote)
     results = {}
@@ -881,7 +882,7 @@ def ios(args):
         documents, caches = container / "Documents", container / "Library/Caches"
         documents.mkdir(parents=True, exist_ok=True)
         caches.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "ios/Tests/fixtures/native-reading-modes.epub", documents / "reading-modes.epub")
+        shutil.copyfile(READING_MODES_EPUB, documents / "reading-modes.epub")
         for index, (case, report) in enumerate(CASES.items()):
             path = caches / report
             path.unlink(missing_ok=True)
@@ -960,7 +961,7 @@ def main():
                "collector_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "artifact_sha256": artifact_hash(args.app),
                "tests_sha256": artifact_hash(args.tests) if args.tests else None,
-               "fixture_sha256": hashlib.sha256((ROOT / "ios/Tests/fixtures/native-reading-modes.epub").read_bytes()).hexdigest()}
+               "fixture_sha256": hashlib.sha256(READING_MODES_EPUB.read_bytes()).hexdigest()}
     if args.platform == "ios":
         summary.update(ios_shard=args.ios_shard, ios_device_family=args.ios_device_family)
     if args.with_selection or args.ios_shard in ("selection", "motion"):

@@ -41,10 +41,10 @@ struct NearbyState: Decodable { let address: String; let status: String; let dev
     init(library: PreviewLibrary) { self.library = library }
     func stop() { desiredListening=false; discovery.unpublish(); intent = UUID(); reader_ios_stop_nearby(); operation?.cancel(); polling?.cancel(); busy = false; listening = false; address = "" }
     func refresh() async {
-        let client = library.client
+        let client = library.client, revision = library.progressRevision
         do { state = try await Task.detached { try client.call("peer_state", as: NearbyState.self) }.value; address = state?.address ?? ""; listening = !address.isEmpty
             if let state,listening,let port=Int32(address.split(separator:":").last ?? "") {discovery.publish(id:state.device_id,name:state.device_name,port:port)}else{discovery.unpublish()}
-            if let summary = state?.result { library.offer = summary.offer; await library.reload() }
+            if let summary = state?.result { await library.receive(summary, since: revision) }
             reconnectIfAvailable()
         }
         catch { self.error = L("sync.error_connection_failed") }
@@ -64,13 +64,13 @@ struct NearbyState: Decodable { let address: String; let status: String; let dev
     func connect(peer: String? = nil) {
         guard !busy else { return };polling?.cancel();polling=nil; error = nil; busy = true
         if let peer {lastAttempt[peer]=Date()}
-        let generation = UUID(); intent = generation; let client = library.client, address = remoteAddress, pin = remotePin, path = library.openPath
+        let generation = UUID(); intent = generation; let client = library.client, address = remoteAddress, pin = remotePin, path = library.openPath, revision = library.progressRevision
         operation = Task {
             await library.flush()
             do {
                 let summary: SyncSummary = try await Task.detached { try client.call("peer_connect", ["address":address,"pin":pin,"open_path":path,"peer_id":peer ?? ""]) }.value
                 guard intent == generation && !Task.isCancelled else { return }
-                library.offer = summary.offer; await library.reload(); await refresh(); busy = false
+                await library.receive(summary, since: revision); await refresh(); busy = false
                 if foreground && desiredListening && !listening { start() }
             } catch { if intent == generation { busy = false; self.error = L("sync.error_connection_failed");await refresh();if foreground && desiredListening && !listening {let message=self.error;start();self.error=message} } }
         }

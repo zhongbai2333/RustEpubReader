@@ -125,6 +125,48 @@ impl RetryQueue {
     }
 }
 
+/// Admit an EPUB validated by the download worker. Never seed the new entry
+/// with an unvalidated remote position. Apply that separately via apply_incoming.
+pub fn import_staged(
+    data_dir: &str,
+    library: &mut crate::library::Library,
+    staged: &Path,
+    info: &CloudBook,
+) -> Result<crate::library::BookEntry, String> {
+    // Only the private staging file may be consumed by rename. Hashing and
+    // parsing run before the lease so a page turn can still save meanwhile.
+    let original = std::fs::symlink_metadata(staged).map_err(|_| "Missing staged download")?;
+    if staged != super::mobile::stage_path(data_dir, &info.hash)?
+        || !original.is_file()
+        || original.len() != info.size
+    {
+        return Err("Invalid staged download".into());
+    }
+    let book = crate::epub::EpubBook::open_cached(
+        staged,
+        &Path::new(data_dir).join(".cache/chapter-index"),
+    )?;
+    if book.indexed_hash() != Some(info.hash.as_str()) {
+        return Err("Staged book integrity check failed".into());
+    }
+    drop(book);
+    let metadata = crate::epub::EpubBook::read_metadata(staged);
+    let _access = crate::library::access::lock(data_dir)?;
+    let current = std::fs::symlink_metadata(staged).map_err(|_| "Missing staged download")?;
+    if !current.is_file()
+        || current.len() != original.len()
+        || current.modified().ok() != original.modified().ok()
+    {
+        return Err("Staged download changed during verification".into());
+    }
+    if let Some(restored) =
+        crate::library::archive::restore_download_file(data_dir, library, &info.hash, staged)?
+    {
+        return Ok(restored);
+    }
+    library.publish_download(data_dir, staged, info, metadata)
+}
+
 pub fn record_transfer_failure(
     root: &str,
     owner: &str,

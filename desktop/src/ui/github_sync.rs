@@ -1,15 +1,15 @@
-//! Optional GitHub sync UI and main-thread application of background results.
+//! GitHub sync stages and commits on the worker. The window owns the live journal.
 use crate::{
     app::ReaderApp,
-    github_sync::{self, LocalBook, SyncPhase, SyncResult, TransferFailure},
+    github_sync::{
+        self,
+        mobile::{self, CommittedSync, SyncRequest},
+        SyncPhase, TransferFailure,
+    },
 };
 use eframe::egui;
-use reader_core::{
-    cloud_sync::{CloudBook, MAX_DOCUMENT_BYTES},
-    sharing::ProgressEntry,
-};
+use reader_core::{library::Library, sharing::ProgressEntry};
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -21,7 +21,7 @@ type Journal = reader_core::cloud_sync::SyncJournal;
 #[derive(Default)]
 pub struct CloudSyncState {
     journal: Option<Journal>,
-    pending: Option<mpsc::Receiver<Result<(SyncResult, usize), String>>>,
+    pending: Option<mpsc::Receiver<Result<CommittedSync, String>>>,
     cancel: Arc<AtomicBool>,
     last_attempt: Option<Instant>,
     dirty_at: Option<Instant>,
@@ -49,7 +49,8 @@ impl CloudSyncState {
     }
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
-        self.pending = None;
+        // Drain the previous worker before reusing its staging directory.
+        // A commit already in progress must finish even if the account changes.
         self.last_attempt = None;
         self.account = None;
         self.phase = None;
@@ -102,7 +103,6 @@ impl ReaderApp {
     }
     fn cloud_save_journal(&mut self) {
         if let Some(journal) = &mut self.cloud_sync.journal {
-            journal.capture_recent(&self.data_dir);
             let result = journal.save(&self.data_dir);
             if result.is_err() {
                 self.cloud_sync.status = self.i18n.t("cloud.save_failed").into();
@@ -111,11 +111,9 @@ impl ReaderApp {
     }
     pub(crate) fn cloud_record_recent(&mut self) {
         self.cloud_journal_init();
-        self.cloud_sync
-            .journal
-            .as_mut()
-            .unwrap()
-            .capture_recent(&self.data_dir);
+        if let Some(journal) = &mut self.cloud_sync.journal {
+            journal.capture_recent(&self.data_dir);
+        }
         self.cloud_sync.dirty_at = Some(Instant::now());
         self.cloud_save_journal();
     }
@@ -124,11 +122,11 @@ impl ReaderApp {
         hash: &str,
     ) -> Option<reader_core::cloud_progress::VersionedProgress> {
         self.cloud_journal_init();
-        let journal = self.cloud_sync.journal.as_ref()?;
-        Some(reader_core::cloud_progress::VersionedProgress {
-            progress: journal.own.progress.get(hash)?.clone(),
-            version: journal.own.progress_version(hash),
-        })
+        self.cloud_sync
+            .journal
+            .as_ref()?
+            .own
+            .versioned_progress(hash)
     }
     pub(crate) fn cloud_accept_progress(
         &mut self,
@@ -172,10 +170,7 @@ impl ReaderApp {
         if !journal.record_at(p, event_ms) {
             return None;
         }
-        let record = reader_core::cloud_progress::VersionedProgress {
-            progress: journal.own.progress[&hash].clone(),
-            version: journal.own.progress_version(&hash),
-        };
+        let record = journal.own.versioned_progress(&hash)?;
         self.cloud_sync.dirty_at = Some(Instant::now());
         self.cloud_save_journal();
         Some(record)
@@ -203,20 +198,13 @@ impl ReaderApp {
             self.cloud_sync.needs_auth = true;
             return;
         };
-        self.cloud_journal_init();
-        let journal = self.cloud_sync.journal.as_mut().unwrap();
-        journal.capture_recent(&self.data_dir);
-        if let Ok(activity) =
-            reader_core::reading_activity::export(&self.data_dir, &journal.own.device_id)
-        {
-            for (hash, value) in activity {
-                journal.own.activity.entry(hash).or_default().merge(&value);
-            }
-        }
-        let own = journal.own.clone();
-        let seen = journal.seen.clone();
-        let entries = self.library.books.clone();
-        self.cloud_save_journal();
+        self.record_outgoing_progress();
+        let device = self
+            .peer_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cloud_sync.cancel = cancel.clone();
@@ -241,134 +229,28 @@ impl ReaderApp {
         let data_dir = self.data_dir.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let mut own = own;
-                let mut books = Vec::new();
-                let mut skipped = 0;
-                for entry in entries {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err("Sync cancelled".into());
-                    }
-                    if phase == SyncPhase::Progress {
-                        if let Some(hash) =
-                            reader_core::library::Library::read_book_config(&data_dir, &entry.id)
-                                .and_then(|c| c.file_hash)
-                        {
-                            if !seen.contains(&hash) {
-                                own.progress
-                                    .entry(hash.clone())
-                                    .or_insert_with(|| ProgressEntry {
-                                        book_hash: hash,
-                                        title: entry.title,
-                                        chapter: entry.last_chapter,
-                                        block: entry.last_block,
-                                        char_offset: entry.last_char_offset,
-                                        chapter_title: entry.last_chapter_title,
-                                        timestamp: if (
-                                            entry.last_chapter,
-                                            entry.last_block,
-                                            entry.last_char_offset,
-                                        ) == (0, 0, 0)
-                                        {
-                                            0
-                                        } else {
-                                            entry.last_opened
-                                        },
-                                    });
-                            }
-                        }
-                        continue;
-                    }
-                    let Ok(metadata) = std::fs::metadata(&entry.path) else {
-                        skipped += 1;
-                        continue;
-                    };
-                    if metadata.len() > MAX_DOCUMENT_BYTES {
-                        skipped += 1;
-                        continue;
-                    }
-                    let Some(hash) =
-                        reader_core::library::Library::read_book_config(&data_dir, &entry.id)
-                            .and_then(|c| c.file_hash)
-                            .or_else(|| reader_core::epub::EpubBook::file_hash(&entry.path).ok())
-                    else {
-                        skipped += 1;
-                        continue;
-                    };
-                    if !seen.contains(&hash) {
-                        own.progress
-                            .entry(hash.clone())
-                            .or_insert_with(|| ProgressEntry {
-                                book_hash: hash.clone(),
-                                title: entry.title.clone(),
-                                chapter: entry.last_chapter,
-                                block: entry.last_block,
-                                char_offset: entry.last_char_offset,
-                                chapter_title: entry.last_chapter_title.clone(),
-                                timestamp: if (
-                                    entry.last_chapter,
-                                    entry.last_block,
-                                    entry.last_char_offset,
-                                ) == (0, 0, 0)
-                                {
-                                    0
-                                } else {
-                                    entry.last_opened
-                                },
-                            });
-                    }
-                    books.push(LocalBook {
-                        info: CloudBook {
-                            hash,
-                            title: entry.title,
-                            size: metadata.len(),
-                        },
-                        path: PathBuf::from(entry.path),
-                    });
-                }
-                let device_id = own.device_id.clone();
-                github_sync::sync_phase(
-                    token,
-                    owner.clone(),
-                    own,
-                    books,
-                    cancel.clone(),
-                    count_contributions,
-                    phase,
+                let library = Library::read_snapshot(&data_dir)?;
+                let journal = Journal::load(&data_dir, &device);
+                let prepared = mobile::prepare(
                     &data_dir,
-                    retry_failed,
-                )
-                .and_then(|mut result| {
-                    let mut validated = Vec::new();
-                    for book in std::mem::take(&mut result.downloaded) {
-                        if cancel.load(Ordering::SeqCst) {
-                            return Err("Sync cancelled".into());
-                        }
-                        let checked = (|| {
-                            let temporary = tempfile::NamedTempFile::new()
-                                .map_err(|_| "Cannot stage downloaded book")?;
-                            let path = if let Some(path) = &book.path {
-                                path.as_path()
-                            } else {
-                                book.save_to(temporary.path())?;
-                                temporary.path()
-                            };
-                            reader_core::epub::EpubBook::open_lazy(path)
-                                .map_err(|_| "Downloaded file is not a valid EPUB")?;
-                            Ok::<_, String>(())
-                        })();
-                        match checked {
-                            Ok(()) => validated.push(book),
-                            Err(error) => {
-                                result.failed = github_sync::record_transfer_failure(
-                                    &data_dir, &owner, &device_id, "download", &book.info, error,
-                                )?;
-                                result.next_retry_after = Some(30);
-                            }
-                        }
-                    }
-                    result.downloaded = validated;
-                    Ok((result, skipped))
-                })
+                    library,
+                    journal,
+                    SyncRequest {
+                        token,
+                        owner,
+                        cancel: cancel.clone(),
+                        count_contributions,
+                        phase,
+                        retry_failed,
+                    },
+                )?;
+                // Rebase on edits made during network I/O. Once committed, the
+                // window merges any subsequent edits before publishing the journal.
+                let journal = Journal::load(&data_dir, &device);
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Sync cancelled".into());
+                }
+                mobile::commit(&data_dir, journal, prepared)
             })();
             let _ = tx.send(result);
             if let Some(ctx) = ctx {
@@ -376,21 +258,56 @@ impl ReaderApp {
             }
         });
     }
+    fn refresh_cloud_library(&mut self) -> Result<(), String> {
+        self.library = Library::read_snapshot(&self.data_dir)?;
+        if self
+            .book_path
+            .as_ref()
+            .is_some_and(|path| !self.library.books.iter().any(|entry| &entry.path == path))
+        {
+            self.close_book_presentation();
+            self.book_path = None;
+            self.current_book_hash = None;
+            self.book = None;
+        } else if let Some(config) = self.book_config.as_mut() {
+            if let Some(updated) = Library::load_book_config(&self.data_dir, &config.id)? {
+                *config = updated;
+            }
+        }
+        Ok(())
+    }
+
     pub fn cloud_poll(&mut self, ctx: &egui::Context) {
         if !self.github_sync_enabled
             || self.cloud_sync.account.is_some() && self.cloud_sync.account != self.github_username
         {
             self.cloud_sync.stop();
-            return;
+            if !self.cloud_sync.is_syncing() {
+                return;
+            }
         }
         let result = self
             .cloud_sync
             .pending
             .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
+            .and_then(|rx| match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Sync worker stopped".into())),
+            });
         if let Some(result) = result {
             let progress_phase = self.cloud_sync.phase == Some(SyncPhase::Progress);
             self.cloud_sync.pending = None;
+            // A late cancellation or I/O error can still leave committed
+            // books. Refresh only the catalog and the currently open config.
+            if let Err(error) = self.refresh_cloud_library() {
+                self.error_msg = Some(error);
+            }
+            let cancelled = self.cloud_sync.cancel.load(Ordering::SeqCst);
+            if cancelled && result.is_err() {
+                ctx.request_repaint();
+                return;
+            }
             self.cloud_sync.last_attempt = Some(Instant::now());
             match result {
                 Err(error) => {
@@ -415,215 +332,41 @@ impl ReaderApp {
                         format!("{}: {display_error}", self.i18n.t("cloud.failed"))
                     };
                 }
-                Ok((mut result, skipped)) => {
-                    self.cloud_sync.retry_delay = result.next_retry_after.unwrap_or(300);
+                Ok(CommittedSync {
+                    journal,
+                    moved,
+                    imported,
+                    mut result,
+                }) => {
+                    self.record_outgoing_progress();
+                    if let Some(live) = self.cloud_sync.journal.as_mut() {
+                        if let Err(error) = live.own.merge_own(&journal.own) {
+                            self.error_msg = Some(error);
+                            return;
+                        }
+                        live.seen.extend(journal.seen);
+                        live.applied.extend(journal.applied);
+                    } else {
+                        self.cloud_sync.journal = Some(journal);
+                    }
+                    if cancelled {
+                        self.cloud_save_journal();
+                        self.cloud_sync.last_attempt = None;
+                        ctx.request_repaint();
+                        return;
+                    }
                     self.cloud_sync.throttled = false;
                     self.cloud_sync.needs_auth = false;
-                    let journal = self.cloud_sync.journal.as_mut().unwrap();
-                    journal.capture_recent(&self.data_dir);
-                    // Reading may have continued while network work was in flight.
-                    let _ = journal.own.merge_own(&result.own);
-                    if let Err(error) = reader_core::reading_activity::import(
-                        &self.data_dir,
-                        &journal.own.device_id,
-                        &result.snapshots,
-                    ) {
-                        self.error_msg = Some(error);
+                    if self.book.is_some() {
+                        self.pending_sync_updates
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(moved.into_iter().filter(|notice| {
+                                self.book_path.as_ref() == Some(&notice.path)
+                                    && self.current_book_hash.as_ref()
+                                        == Some(&notice.record.progress.book_hash)
+                            }));
                     }
-                    journal.seen.extend(result.own.progress.keys().cloned());
-                    let latest_records = reader_core::cloud_progress::latest_records(
-                        &result.snapshots,
-                        &journal.own,
-                    );
-                    let latest = latest_records
-                        .iter()
-                        .map(|(h, r)| (h.clone(), r.progress.clone()))
-                        .collect::<std::collections::BTreeMap<_, _>>();
-                    if let Err(error) = reader_core::library::archive::ArchiveStore::apply_verified(
-                        &self.data_dir,
-                        &mut self.library,
-                        &result.snapshots,
-                        &journal.own,
-                        &result.confirmed_archives,
-                    ) {
-                        self.error_msg = Some(error);
-                    }
-                    let mut imported = 0;
-                    for book in result.downloaded {
-                        if reader_core::library::archive::ArchiveStore::load(&self.data_dir)
-                            .map(|a| a.hidden(&book.info.hash))
-                            .unwrap_or(true)
-                        {
-                            continue;
-                        }
-
-                        // Recheck the live library: an import may have happened during the request.
-                        if self.library.books.iter().any(|e| {
-                            reader_core::epub::EpubBook::file_hash(&e.path)
-                                .ok()
-                                .as_ref()
-                                == Some(&book.info.hash)
-                        }) {
-                            match github_sync::complete_transfer(
-                                &self.data_dir,
-                                self.github_username.as_deref().unwrap_or(""),
-                                &journal.own.device_id,
-                                "download",
-                                &book.info.hash,
-                            ) {
-                                Ok(failed) => result.failed = failed,
-                                Err(error) => result.terminal_error = Some(error),
-                            }
-                            continue;
-                        }
-                        let import = (|| {
-                            let checked = tempfile::NamedTempFile::new()
-                                .map_err(|_| "Cannot stage downloaded book")?;
-                            book.save_to(checked.path())
-                                .map_err(|_| "Cannot stage downloaded book")?;
-                            // Worker already validated EPUB structure off the UI thread.
-                            let p = latest.get(&book.info.hash);
-                            let previous = self.library.clone();
-                            let entry = if let Some(restored) =
-                                reader_core::library::archive::restore_download_file(
-                                    &self.data_dir,
-                                    &mut self.library,
-                                    &book.info.hash,
-                                    checked.path(),
-                                )
-                                .map_err(|_| "Cannot restore archived book")?
-                            {
-                                restored
-                            } else {
-                                self.library
-                                    .add_or_update(
-                                        &self.data_dir,
-                                        book.info.title.clone(),
-                                        checked.path().to_string_lossy().into_owned(),
-                                        p.map_or(0, |p| p.chapter),
-                                        p.and_then(|p| p.chapter_title.clone()),
-                                    )
-                                    .map_err(|_| "Cannot save downloaded book")?
-                            };
-                            if !std::path::Path::new(&entry.path)
-                                .starts_with(std::path::Path::new(&self.data_dir).join("books"))
-                                || reader_core::epub::EpubBook::file_hash(&entry.path)
-                                    .ok()
-                                    .as_ref()
-                                    != Some(&book.info.hash)
-                            {
-                                self.library = previous;
-                                if let Err(error) = self.library.save_to(&self.data_dir) {
-                                    self.error_msg = Some(error.to_string());
-                                };
-                                return Err("Cannot save downloaded book");
-                            }
-                            Ok(())
-                        })();
-                        match import {
-                            Ok(()) => {
-                                match github_sync::complete_transfer(
-                                    &self.data_dir,
-                                    self.github_username.as_deref().unwrap_or(""),
-                                    &journal.own.device_id,
-                                    "download",
-                                    &book.info.hash,
-                                ) {
-                                    Ok(failed) => result.failed = failed,
-                                    Err(error) => result.terminal_error = Some(error),
-                                }
-                                journal.seen.insert(book.info.hash);
-                                imported += 1;
-                            }
-                            Err(error) => {
-                                match github_sync::record_transfer_failure(
-                                    &self.data_dir,
-                                    self.github_username.as_deref().unwrap_or(""),
-                                    &journal.own.device_id,
-                                    "download",
-                                    &book.info,
-                                    error.into(),
-                                ) {
-                                    Ok(failed) => result.failed = failed,
-                                    Err(error) => result.terminal_error = Some(error),
-                                }
-                                result.next_retry_after = Some(30);
-                            }
-                        }
-                    }
-                    let mut paths_by_hash =
-                        std::collections::BTreeMap::<String, Vec<String>>::new();
-                    for entry in &self.library.books {
-                        if let Some(hash) = reader_core::library::Library::read_book_config(
-                            &self.data_dir,
-                            &entry.id,
-                        )
-                        .and_then(|c| c.file_hash)
-                        .or_else(|| reader_core::epub::EpubBook::file_hash(&entry.path).ok())
-                        {
-                            paths_by_hash
-                                .entry(hash)
-                                .or_default()
-                                .push(entry.path.clone());
-                        }
-                    }
-                    for (hash, record) in latest_records {
-                        let p = &record.progress;
-                        let paths = paths_by_hash.get(&hash).cloned().unwrap_or_default();
-                        let mut accepted = false;
-                        for path in &paths {
-                            let changed = self
-                                .library
-                                .books
-                                .iter()
-                                .find(|e| &e.path == path)
-                                .is_some_and(|e| {
-                                    (e.last_chapter, e.last_block, e.last_char_offset)
-                                        != (p.chapter, p.block, p.char_offset)
-                                });
-                            if changed
-                                && !reader_core::epub::EpubBook::open_lazy(path).is_ok_and(|book| {
-                                    reader_core::cloud_progress::validate_position(&book, p)
-                                })
-                            {
-                                continue;
-                            }
-                            match self.library.apply_versioned_position(
-                                &self.data_dir,
-                                path,
-                                &record,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => continue,
-                                Err(error) => {
-                                    self.error_msg = Some(error);
-                                    continue;
-                                }
-                            }
-                            accepted = true;
-                            if self.current_book_hash.as_ref() == Some(&hash)
-                                && self.book.is_some()
-                                && changed
-                            {
-                                self.pending_sync_updates
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push(reader_core::sharing::CommittedProgress {
-                                        path: path.clone(),
-                                        record: record.clone(),
-                                    });
-                            }
-                        }
-                        if accepted {
-                            journal.accept(&record);
-                            journal.applied.insert(hash, p.timestamp);
-                        }
-                    }
-                    if let Err(error) =
-                        journal.apply_recent(&self.data_dir, &mut self.library, &result.snapshots)
-                    {
-                        self.error_msg = Some(error.to_string());
-                    };
                     if !progress_phase {
                         self.cloud_sync.completed_at = Some(reader_core::now_secs());
                     }
@@ -634,7 +377,7 @@ impl ReaderApp {
                         result.uploaded,
                         imported,
                         self.i18n.t("cloud.skipped"),
-                        skipped
+                        result.skipped
                     );
                     self.cloud_sync.retry_delay = result.next_retry_after.unwrap_or(300);
                     self.cloud_sync.failed = std::mem::take(&mut result.failed);
@@ -646,24 +389,6 @@ impl ReaderApp {
                                 &self.cloud_sync.failed.len().to_string()
                             )
                         ));
-                    }
-                    if let Err(error) = github_sync::apply_cached_annotations(
-                        &self.data_dir,
-                        &self.github_username.clone().unwrap_or_default(),
-                    ) {
-                        result.annotation_error.get_or_insert(error);
-                    }
-                    if let Some(config) = self.book_config.as_mut() {
-                        match reader_core::library::Library::load_book_config(
-                            &self.data_dir,
-                            &config.id,
-                        ) {
-                            Ok(Some(updated)) => *config = updated,
-                            Err(error) => {
-                                result.annotation_error.get_or_insert(error);
-                            }
-                            _ => {}
-                        }
                     }
                     if let Some(error) = result.annotation_error {
                         self.cloud_sync.status.push_str(&format!(" · {error}"));
@@ -682,14 +407,6 @@ impl ReaderApp {
                             format!("{}: {error}", self.i18n.t("cloud.failed"));
                     }
                     self.cloud_save_journal();
-                    if self.book_path.as_ref().is_some_and(|path| {
-                        !self.library.books.iter().any(|entry| &entry.path == path)
-                    }) {
-                        self.close_book_presentation();
-                        self.book_path = None;
-                        self.current_book_hash = None;
-                        self.book = None;
-                    }
                     if progress_phase {
                         self.cloud_start_phase(SyncPhase::Books, self.cloud_sync.retry_failed);
                     }
@@ -888,5 +605,124 @@ impl ReaderApp {
                 self.i18n.t("sync.never_synced"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_a_worker_drains_it_before_reusing_the_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ReaderApp::from_data_dir(root.path().to_str().unwrap().to_owned());
+        let (tx, rx) = mpsc::channel();
+        app.cloud_sync.pending = Some(rx);
+        app.cloud_set_enabled(false);
+        let ctx = egui::Context::default();
+        app.cloud_poll(&ctx);
+        assert!(app.cloud_sync.is_syncing());
+        tx.send(Err("Sync cancelled".into())).unwrap();
+        app.cloud_poll(&ctx);
+        assert!(!app.cloud_sync.is_syncing());
+        assert!(app.cloud_sync.completed_at.is_none());
+        assert!(!app.cloud_sync.status.contains("Sync cancelled"));
+    }
+
+    #[test]
+    fn completing_after_catalog_invalidation_recovers_the_journal_and_worker_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = ReaderApp::from_data_dir(root.path().to_str().unwrap().to_owned());
+        app.github_sync_enabled = true;
+        app.github_username = Some("tester".into());
+        app.cloud_journal_init();
+        let own = app.cloud_sync.journal.as_ref().unwrap().own.clone();
+        let (tx, rx) = mpsc::channel();
+        app.cloud_sync.pending = Some(rx);
+        app.cloud_invalidate_journal();
+        let data_dir = app.data_dir.clone();
+        let epub = include_bytes!("../../../core/tests/fixtures/native-typography.epub");
+        let hash = reader_core::bytes_hash(epub);
+        // The annotation cache refers to a book that is still being downloaded.
+        let remote = tempfile::tempdir().unwrap();
+        let remote_root = remote.path().to_str().unwrap();
+        let remote_entry = Library::load_from(remote_root)
+            .unwrap()
+            .add_or_update_from_bytes(remote_root, "Book".into(), epub, 0, None)
+            .unwrap();
+        let mut config = Library::load_book_config(remote_root, &remote_entry.id)
+            .unwrap()
+            .unwrap();
+        config.bookmarks.push(reader_core::library::Bookmark {
+            chapter: 0,
+            block: 1,
+            created_at: 1,
+        });
+        config.save(remote_root).unwrap();
+        let cache = root.path().join("github-annotations");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(format!("{}.json", reader_core::bytes_hash(b"tester"))),
+            serde_json::to_vec(&serde_json::json!({"schema_version":1,"books":{(hash.clone()):config.annotation_state}})).unwrap()
+        ).unwrap();
+        let staging = root.path().join("github-sync-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join(format!("{hash}.epub")), epub).unwrap();
+        let prepared = mobile::PreparedResult {
+            owner: "tester".into(),
+            own,
+            annotation_error: None,
+            snapshots: vec![],
+            confirmed_archives: Default::default(),
+            downloaded: vec![mobile::StagedBook {
+                info: reader_core::cloud_sync::CloudBook {
+                    hash,
+                    title: "New book".into(),
+                    size: epub.len() as u64,
+                },
+            }],
+            uploaded: 0,
+            skipped: 0,
+            failed: vec![],
+            next_retry_after: None,
+            terminal_error: None,
+        };
+        let journal = Journal::load(&data_dir, &prepared.own.device_id);
+        let lease = reader_core::library::access::lock(&data_dir).unwrap();
+        let worker = std::thread::spawn(move || {
+            tx.send(mobile::commit(&data_dir, journal, prepared))
+                .unwrap();
+        });
+        let ctx = egui::Context::default();
+        app.cloud_poll(&ctx);
+        assert!(app.cloud_sync.is_syncing());
+        drop(lease);
+        worker.join().unwrap();
+        assert!(app.library.books.is_empty());
+        let committed = Library::read_snapshot(&app.data_dir).unwrap();
+        assert_eq!(committed.books.len(), 1);
+        let id = &committed.books[0].id;
+        let mut local = Library::load_book_config(&app.data_dir, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.bookmarks.len(), 1);
+        // A local edit between the worker's send and the next frame must survive.
+        app.book_config = Some(local.clone());
+        local.bookmarks.push(reader_core::library::Bookmark {
+            chapter: 0,
+            block: 2,
+            created_at: 2,
+        });
+        local.save(&app.data_dir).unwrap();
+        app.cloud_poll(&ctx);
+        assert_eq!(app.library.books.len(), 1);
+        assert_eq!(app.book_config.as_ref().unwrap().bookmarks.len(), 2);
+        assert!(app.cloud_sync.completed_at.is_some());
+        assert!(app.cloud_sync.journal.is_some());
+        let (tx, rx) = mpsc::channel();
+        app.cloud_sync.pending = Some(rx);
+        drop(tx);
+        app.cloud_poll(&ctx);
+        assert!(!app.cloud_sync.is_syncing());
+        assert!(app.cloud_sync.status.contains("Sync worker stopped"));
     }
 }

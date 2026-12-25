@@ -5,6 +5,9 @@ name: CI
         branches: ["main", "dev"]
         paths:
             - ".github/actions/**"
+            - ".cargo/**"
+            - "icon/**"
+            - "tests/fixtures/**"
             - "scripts/**"
             - "resources/**"
             - "vendor/**"
@@ -27,6 +30,9 @@ name: CI
         branches: ["main", "dev"]
         paths:
             - ".github/actions/**"
+            - ".cargo/**"
+            - "icon/**"
+            - "tests/fixtures/**"
             - "scripts/**"
             - "resources/**"
             - "vendor/**"
@@ -88,11 +94,14 @@ jobs:
                   restore-keys: |
                       ${{ runner.os }}-${{ runner.arch }}-cargo-ci-v2-${{ steps.rust.outputs.cachekey }}-
 
-            - name: Validate shared translations
+            - name: Validate shared translations and font catalog
               run: |
                   python3 scripts/check-i18n.py
                   python3 scripts/check-font-catalog.py
                   python3 scripts/test-i18n.py
+
+            - name: Test build and verification tools
+              run: |
                   python3 scripts/test-mobile-runtime.py
                   python3 scripts/test-ios-ci.py
                   python3 scripts/test-ci-cache.py
@@ -106,9 +115,6 @@ jobs:
 
             - name: Check formatting
               run: cargo fmt --all -- --check
-
-            - name: Verify Cargo.lock is synchronized
-              run: cargo metadata --locked --format-version 1 > /dev/null
 
             - name: Run Clippy
               run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -215,7 +221,7 @@ jobs:
               working-directory: android
               run: |
                   chmod +x gradlew
-                  ./gradlew :app:testDebugUnitTest :app:lintVitalRelease -x cargoBuild --stacktrace
+                  ./gradlew :pagecurl:testDebugUnitTest :app:testDebugUnitTest :app:lintVitalRelease -x cargoBuild --stacktrace
 
     build-desktop:
         name: Build desktop packages

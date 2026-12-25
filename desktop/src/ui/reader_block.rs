@@ -4,7 +4,10 @@ use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId};
 
-use reader_core::epub::{ContentBlock, InlineStyle, TextSpan};
+use reader_core::epub::{
+    native::NativeStyle, ContentBlock, CorrectionInfo, CorrectionStatus, InlineStyle, TextSpan,
+};
+use std::borrow::Cow;
 
 use super::reader_state::*;
 
@@ -89,32 +92,78 @@ fn append_font_runs(
     }
 }
 
-// ── Content layout (was `ReaderApp::render_content_layout`, no `&self`) ──
+pub(crate) type BlockHighlightRanges =
+    std::collections::HashMap<usize, Vec<(usize, usize, reader_core::library::HighlightColor)>>;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) fn chapter_highlights(
+    config: Option<&reader_core::library::BookConfig>,
+    chapter: usize,
+) -> BlockHighlightRanges {
+    let mut ranges = BlockHighlightRanges::new();
+    if let Some(config) = config {
+        for h in config.highlights.iter().filter(|h| h.chapter == chapter) {
+            ranges.entry(h.start_block).or_default().push((
+                h.start_offset,
+                h.end_offset,
+                h.color.clone(),
+            ));
+        }
+    }
+    ranges
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ContentStyle<'a> {
+    pub h_margin: f32,
+    pub text_width: f32,
+    pub font_size: f32,
+    pub title_font_scale: f32,
+    pub bg_color: Color32,
+    pub font_color: Option<Color32>,
+    pub font_family_name: &'a str,
+    pub i18n: &'a reader_core::i18n::I18n,
+}
+
+pub(crate) struct ChapterContent<'a> {
+    pub index: usize,
+    pub chapter: &'a reader_core::epub::Chapter,
+    pub highlights: &'a BlockHighlightRanges,
+}
+
+pub(crate) struct ContentSlice {
+    pub blocks: std::ops::Range<usize>,
+    pub show_title: bool,
+    pub fragment: Option<super::reader_pagination::PageFragment>,
+}
+
 pub(crate) fn render_content_layout(
     ui: &mut egui::Ui,
-    h_margin: f32,
-    text_width: f32,
-    title: &str,
-    blocks: &[ContentBlock],
-    block_start: usize,
-    block_end: usize,
-    show_title: bool,
-    fragment: Option<super::reader_pagination::PageFragment>,
-    font_size: f32,
-    title_font_scale: f32,
-    bg_color: Color32,
-    current_chapter: usize,
-    font_color: Option<Color32>,
-    font_family_name: &str,
-    i18n: &reader_core::i18n::I18n,
+    style: ContentStyle<'_>,
+    content: &ChapterContent<'_>,
+    slice: ContentSlice,
     clicked_link: &mut Option<String>,
-    highlight_ranges: &std::collections::HashMap<
-        usize,
-        Vec<(usize, usize, reader_core::library::HighlightColor)>,
-    >,
 ) {
+    let ContentStyle {
+        h_margin,
+        text_width,
+        font_size,
+        title_font_scale,
+        bg_color,
+        font_color,
+        font_family_name,
+        i18n,
+    } = style;
+    let current_chapter = content.index;
+    let title = &content.chapter.title;
+    let blocks = &content.chapter.blocks;
+    let highlight_ranges = content.highlights;
+    let ContentSlice {
+        blocks: range,
+        show_title,
+        fragment,
+    } = slice;
+    let block_end = range.end.min(blocks.len());
+    let block_start = range.start.min(block_end);
     super::reader_images::reading_column(blocks, text_width, font_size, title_font_scale);
     let show_title = show_title
         && !blocks
@@ -367,6 +416,104 @@ fn native_galley(
     galley
 }
 
+// Correction rendering must preserve scalar offsets used by links and selection.
+enum CorrectionMark {
+    Underline {
+        original: String,
+        suggestion: String,
+        confidence: f32,
+    },
+    Ruby(String),
+}
+
+fn corrected_spans<'a>(
+    spans: &'a [TextSpan],
+    corrections: &[CorrectionInfo],
+    editable: bool,
+) -> (Cow<'a, [TextSpan]>, Vec<(usize, CorrectionMark)>) {
+    if corrections.is_empty() {
+        return (Cow::Borrowed(spans), Vec::new());
+    }
+    let by_offset: std::collections::HashMap<_, _> =
+        corrections.iter().map(|c| (c.char_offset, c)).collect();
+    let mut marks = Vec::new();
+    let mut offset = 0;
+    let mut display = spans.to_vec();
+    for span in &mut display {
+        span.text = span
+            .text
+            .chars()
+            .map(|ch| {
+                let index = offset;
+                offset += 1;
+                let Some(correction) = by_offset.get(&index) else {
+                    return ch;
+                };
+                let mark = match correction.status {
+                    CorrectionStatus::Ignored => return ch,
+                    CorrectionStatus::Pending if editable => CorrectionMark::Underline {
+                        original: correction.original.clone(),
+                        suggestion: correction.corrected.clone(),
+                        confidence: correction.confidence,
+                    },
+                    CorrectionStatus::Rejected => {
+                        CorrectionMark::Ruby(correction.corrected.clone())
+                    }
+                    CorrectionStatus::Pending | CorrectionStatus::Accepted => {
+                        let mut replacement = correction.corrected.chars();
+                        if let (Some(single), None) = (replacement.next(), replacement.next()) {
+                            marks.push((index, CorrectionMark::Ruby(correction.original.clone())));
+                            return single;
+                        }
+                        return ch;
+                    }
+                };
+                marks.push((index, mark));
+                ch
+            })
+            .collect();
+    }
+    (Cow::Owned(display), marks)
+}
+
+fn link_at(spans: &[TextSpan], style: &NativeStyle, mut index: usize) -> Option<String> {
+    if let Some(note) = style
+        .inline
+        .iter()
+        .rev()
+        .filter(|range| (range.start..range.end).contains(&index))
+        .find_map(|range| range.note.as_ref())
+    {
+        return Some(format!("reader-note:{note}"));
+    }
+    for span in spans {
+        let len = span.text.chars().count();
+        if index < len {
+            return span.link_url.clone();
+        }
+        index -= len;
+    }
+    None
+}
+
+fn handle_link(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    galley: &egui::Galley,
+    rect: egui::Rect,
+    spans: &[TextSpan],
+    style: &NativeStyle,
+) -> Option<String> {
+    let pos = ui.ctx().pointer_hover_pos()?;
+    if !rect.intersect(ui.clip_rect()).contains(pos) {
+        return None;
+    }
+    let cursor = galley.cursor_from_pos(pos - rect.min);
+    let url = link_at(spans, style, cursor.ccursor.index)?;
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    response.clicked().then_some(url)
+}
+
 // ── Block-level rendering ──
 
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +547,7 @@ pub(crate) fn render_block(
                 render_block_content(
                     ui,
                     block,
+                    style,
                     font_size,
                     title_font_scale,
                     bg_color,
@@ -438,6 +586,7 @@ fn native_insets(
 fn render_block_content(
     ui: &mut egui::Ui,
     block: &ContentBlock,
+    style: NativeStyle,
     font_size: f32,
     title_font_scale: f32,
     bg_color: Color32,
@@ -449,10 +598,6 @@ fn render_block_content(
     block_key: BlockKey,
     highlight_ranges: &[(usize, usize, reader_core::library::HighlightColor)],
 ) {
-    let style = block.native_style();
-    if style.hidden {
-        return;
-    }
     let font_size = style.size_at(font_size);
     ui.add_space(font_size * style.before.unwrap_or(0.0));
     if !style.ruby.is_empty() {
@@ -678,146 +823,18 @@ fn render_block_content(
                 },
             );
 
-            // Handle individual link clicks via pointer position matching
-            if let Some(hover_pos) = ui.ctx().pointer_hover_pos() {
-                if rect.intersect(ui.clip_rect()).contains(hover_pos) {
-                    let cursor = galley.cursor_from_pos(hover_pos - rect.min);
-                    let mut cumulative = 0;
-                    let mut hovered_url = None;
-                    for span in spans {
-                        let span_len = span.text.chars().count();
-                        if cursor.ccursor.index >= cumulative
-                            && cursor.ccursor.index < cumulative + span_len
-                        {
-                            hovered_url = span.link_url.clone();
-                            break;
-                        }
-                        cumulative += span_len;
-                    }
-
-                    let hovered_url = style
-                        .inline
-                        .iter()
-                        .rev()
-                        .find(|r| {
-                            cursor.ccursor.index >= r.start
-                                && cursor.ccursor.index < r.end
-                                && r.note.is_some()
-                        })
-                        .and_then(|r| r.note.as_ref())
-                        .map(|href| format!("reader-note:{href}"))
-                        .or(hovered_url);
-                    if let Some(url) = hovered_url {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        if response.clicked() {
-                            *clicked_link = Some(url);
-                        }
-                    }
-                }
+            if let Some(url) = handle_link(ui, &response, &galley, rect, spans, &style) {
+                *clicked_link = Some(url);
             }
             ui.add_space(font_size * style.after.unwrap_or(0.4));
         }
         ContentBlock::Paragraph { spans, .. } => {
             let is_readwrite = CSC_READWRITE.get();
 
-            // ── Build display spans and annotation info based on CSC state ──
-            // annotation tuple: (char_offset, top_text, confidence, status_tag)
-            //   status_tag: 0=Pending(ReadOnly ruby), 1=Pending(ReadWrite underline),
-            //               2=Accepted, 3=Rejected
-            let (display_spans, csc_annotations) = CSC_CORRECTIONS.with(|csc| {
-                let map = csc.borrow();
-                let empty_result = (
-                    spans.to_vec(),
-                    Vec::<(usize, String, String, f32, u8)>::new(),
-                );
-                let corrections = match map.get(&block_key) {
-                    Some(c) if !c.is_empty() => c,
-                    _ => return empty_result,
-                };
-
-                // Pre-build O(1) lookup by char_offset
-                let corr_map: std::collections::HashMap<usize, &reader_core::epub::CorrectionInfo> =
-                    corrections.iter().map(|c| (c.char_offset, c)).collect();
-
-                let mut modified = Vec::new();
-                let mut annotations: Vec<(usize, String, String, f32, u8)> = Vec::new();
-                let mut offset = 0usize;
-
-                for span in spans {
-                    let chars: Vec<char> = span.text.chars().collect();
-                    let mut new_text = String::new();
-                    for (i, &ch) in chars.iter().enumerate() {
-                        let abs = offset + i;
-                        if let Some(corr) = corr_map.get(&abs) {
-                            match (&corr.status, is_readwrite) {
-                                // Pending + ReadWrite: show original text (underline later)
-                                (reader_core::epub::CorrectionStatus::Pending, true) => {
-                                    new_text.push(ch);
-                                    annotations.push((
-                                        abs,
-                                        corr.corrected.clone(),
-                                        corr.original.clone(),
-                                        corr.confidence,
-                                        1,
-                                    ));
-                                }
-                                // Pending + ReadOnly: show corrected text, original gray above
-                                (reader_core::epub::CorrectionStatus::Pending, false) => {
-                                    if corr.corrected.chars().count() == 1 {
-                                        new_text.push_str(&corr.corrected);
-                                        annotations.push((
-                                            abs,
-                                            corr.original.clone(),
-                                            corr.corrected.clone(),
-                                            corr.confidence,
-                                            0,
-                                        ));
-                                    } else {
-                                        new_text.push(ch);
-                                    }
-                                }
-                                // Accepted: show corrected text, original gray above
-                                (reader_core::epub::CorrectionStatus::Accepted, _) => {
-                                    if corr.corrected.chars().count() == 1 {
-                                        new_text.push_str(&corr.corrected);
-                                        annotations.push((
-                                            abs,
-                                            corr.original.clone(),
-                                            corr.corrected.clone(),
-                                            corr.confidence,
-                                            2,
-                                        ));
-                                    } else {
-                                        new_text.push(ch);
-                                    }
-                                }
-                                // Rejected: show original text, corrected gray above
-                                (reader_core::epub::CorrectionStatus::Rejected, _) => {
-                                    new_text.push(ch);
-                                    annotations.push((
-                                        abs,
-                                        corr.corrected.clone(),
-                                        corr.original.clone(),
-                                        corr.confidence,
-                                        3,
-                                    ));
-                                }
-                                // Ignored: show original, no annotation
-                                _ => {
-                                    new_text.push(ch);
-                                }
-                            }
-                        } else {
-                            new_text.push(ch);
-                        }
-                    }
-                    modified.push(TextSpan {
-                        text: new_text,
-                        ..span.clone()
-                    });
-                    offset += chars.len();
-                }
-                (modified, annotations)
+            let (display_spans, csc_annotations) = CSC_CORRECTIONS.with(|cache| {
+                let cache = cache.borrow();
+                let corrections = cache.get(&block_key).map(Vec::as_slice).unwrap_or_default();
+                corrected_spans(spans, corrections, is_readwrite)
             });
 
             let job = build_layout_job(
@@ -867,21 +884,14 @@ fn render_block_content(
 
             // ── Paint CSC annotations ──
             if !csc_annotations.is_empty() {
-                let mapping: Vec<_> = (0..text.chars().count()).collect();
                 let ruby_font = FontId::new(font_size * 0.45, FontFamily::Proportional);
                 let ruby_color = Color32::from_gray(140);
                 // Pre-fetch hover position once, skip per-char hover checks if pointer outside block
                 let hover_in_block = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
 
-                for &(char_offset, ref top_text, ref _main_text, confidence, tag) in
-                    &csc_annotations
-                {
-                    if char_offset >= mapping.len() {
-                        continue;
-                    }
-                    let gi = mapping[char_offset];
-                    let cursor_start = galley.from_ccursor(egui::text::CCursor::new(gi));
-                    let cursor_end = galley.from_ccursor(egui::text::CCursor::new(gi + 1));
+                for (char_offset, mark) in csc_annotations {
+                    let cursor_start = galley.from_ccursor(egui::text::CCursor::new(char_offset));
+                    let cursor_end = galley.from_ccursor(egui::text::CCursor::new(char_offset + 1));
                     let pos_start = galley.pos_from_cursor(&cursor_start);
                     let pos_end = galley.pos_from_cursor(&cursor_end);
 
@@ -897,9 +907,12 @@ fn render_block_content(
                     let y_top = rect.min.y + pos_start.min.y;
                     let y_bottom = rect.min.y + pos_start.max.y;
 
-                    match tag {
-                        // ReadWrite + Pending: red underline + hover tooltip + click rect
-                        1 => {
+                    match mark {
+                        CorrectionMark::Underline {
+                            original,
+                            suggestion,
+                            confidence,
+                        } => {
                             // Draw red underline
                             let underline_y = y_bottom - 1.0;
                             ui.painter().line_segment(
@@ -920,10 +933,10 @@ fn render_block_content(
                                         egui::Id::new("csc_rw_tooltip"),
                                         |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label(_main_text);
+                                                ui.label(&original);
                                                 ui.colored_label(
                                                     Color32::from_rgb(60, 180, 80),
-                                                    format!("→ {}", top_text),
+                                                    format!("→ {suggestion}"),
                                                 );
                                                 ui.label(format!("({:.0}%)", confidence * 100.0));
                                             });
@@ -941,15 +954,15 @@ fn render_block_content(
                                 r.borrow_mut().push(CscRect {
                                     key: block_key,
                                     char_offset,
-                                    original: _main_text.clone(), // original text
-                                    corrected: top_text.clone(),  // corrected text
+                                    original,
+                                    corrected: suggestion,
                                     confidence,
                                     rect: click_rect,
                                 });
                             });
                         }
                         // ReadOnly Pending / Accepted / Rejected: Ruby annotation (top_text above)
-                        0 | 2 | 3 => {
+                        CorrectionMark::Ruby(top_text) => {
                             ui.painter().text(
                                 egui::pos2(x, y_top - 1.0),
                                 egui::Align2::LEFT_BOTTOM,
@@ -958,7 +971,6 @@ fn render_block_content(
                                 ruby_color,
                             );
                         }
-                        _ => {}
                     }
                 }
             }
@@ -971,47 +983,13 @@ fn render_block_content(
                     galley: galley.clone(),
                     rect,
                     clip: ui.clip_rect(),
-                    text: text.clone(),
+                    text,
                     response: response.clone(),
                 },
             );
 
-            // Handle individual link clicks via pointer position matching
-            if let Some(hover_pos) = ui.ctx().pointer_hover_pos() {
-                if rect.intersect(ui.clip_rect()).contains(hover_pos) {
-                    let cursor = galley.cursor_from_pos(hover_pos - rect.min);
-                    let mut cumulative = 0;
-                    let mut hovered_url = None;
-                    for span in &display_spans {
-                        let span_len = span.text.chars().count();
-                        if cursor.ccursor.index >= cumulative
-                            && cursor.ccursor.index < cumulative + span_len
-                        {
-                            hovered_url = span.link_url.clone();
-                            break;
-                        }
-                        cumulative += span_len;
-                    }
-
-                    let hovered_url = style
-                        .inline
-                        .iter()
-                        .rev()
-                        .find(|r| {
-                            cursor.ccursor.index >= r.start
-                                && cursor.ccursor.index < r.end
-                                && r.note.is_some()
-                        })
-                        .and_then(|r| r.note.as_ref())
-                        .map(|href| format!("reader-note:{href}"))
-                        .or(hovered_url);
-                    if let Some(url) = hovered_url {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        if response.clicked() {
-                            *clicked_link = Some(url);
-                        }
-                    }
-                }
+            if let Some(url) = handle_link(ui, &response, &galley, rect, &display_spans, &style) {
+                *clicked_link = Some(url);
             }
             ui.add_space(font_size * style.after.unwrap_or(para_spacing()));
         }
@@ -1539,6 +1517,49 @@ fn estimate_lines(text: &str, font: f32, width: f32, indent: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrections_and_links_use_the_same_unicode_coordinates() {
+        let span = |text: &str, link: Option<&str>| TextSpan {
+            text: text.into(),
+            link_url: link.map(str::to_owned),
+            correction: None,
+            style: InlineStyle::Normal,
+        };
+        let spans = [span("🌱", None), span("错字", Some("chapter"))];
+        let corrections = [CorrectionInfo {
+            original: "错".into(),
+            corrected: "正".into(),
+            confidence: 0.98,
+            char_offset: 1,
+            status: CorrectionStatus::Pending,
+        }];
+        assert!(matches!(
+            corrected_spans(&spans, &[], true).0,
+            Cow::Borrowed(_)
+        ));
+        let (text, marks) = corrected_spans(&spans, &corrections, false);
+        assert_eq!(text[1].text, "正字");
+        assert!(matches!(marks.as_slice(), [(1, CorrectionMark::Ruby(_))]));
+        let (text, marks) = corrected_spans(&spans, &corrections, true);
+        assert_eq!(text[1].text, "错字");
+        assert!(matches!(
+            marks.as_slice(),
+            [(1, CorrectionMark::Underline { .. })]
+        ));
+        let mut style = NativeStyle::default();
+        style
+            .inline
+            .push(reader_core::epub::native::InlinePresentation {
+                start: 1,
+                end: 2,
+                note: Some("n".into()),
+                ..Default::default()
+            });
+        assert_eq!(link_at(&text, &style, 0), None);
+        assert_eq!(link_at(&text, &style, 1).as_deref(), Some("reader-note:n"));
+        assert_eq!(link_at(&text, &style, 2).as_deref(), Some("chapter"));
+    }
 
     #[test]
     fn unicode_punctuation_wraps_across_font_runs_without_changing_source_offsets() {
