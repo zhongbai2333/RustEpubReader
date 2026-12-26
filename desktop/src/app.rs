@@ -1,7 +1,7 @@
 //! The Desktop application state machine, defining main app logic.
 mod opening;
 mod settings;
-mod shortcuts;
+pub(crate) mod shortcuts;
 use settings::AppSettings;
 
 use std::collections::HashMap;
@@ -387,6 +387,7 @@ impl TextSelection {
 }
 
 pub struct ReaderApp {
+    pub(crate) keyboard: shortcuts::Keyboard,
     pub(crate) floating_style: crate::ui::floating::FloatingStyle,
     pub(crate) floating: Option<crate::ui::floating::FloatingReader>,
     pub(crate) speech_duration: Option<std::time::Duration>,
@@ -881,6 +882,7 @@ impl ReaderApp {
             page_curl: Default::default(),
             reader_chrome: Default::default(),
             reader_navigation: Default::default(),
+            keyboard: Default::default(),
             floating_style: Default::default(),
             floating: None,
             speech_duration: None,
@@ -2049,6 +2051,9 @@ impl eframe::App for ReaderApp {
             return;
         }
         self.handle_reader_shortcuts(ctx);
+        if self.floating.is_some() {
+            return;
+        }
 
         if let Some(err) = self.error_msg.clone() {
             let error_title = self.i18n.t("error.title").to_string();
@@ -2152,6 +2157,7 @@ impl eframe::App for ReaderApp {
         self.render_book_opening(ctx);
         self.render_reader_introduction(ctx);
         self.render_backup(ctx);
+        self.render_keyboard_ui(ctx);
         #[cfg(debug_assertions)]
         if !floating_preview {
             self.capture_appearance_preview(ctx);

@@ -103,6 +103,20 @@ impl ReaderApp {
                             .stroke(egui::Stroke::NONE),
                         |ui| {
                             design::menu_style(ui);
+                            ui.set_width(260.);
+                            if design::menu_item(ui, &self.fullscreen_label(), false, false)
+                                .clicked()
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                                self.toggle_fullscreen(ui.ctx());
+                            }
+                            if design::menu_item(ui, self.i18n.t("keys.title"), false, false)
+                                .clicked()
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                                self.open_shortcut_editor();
+                            }
+                            ui.separator();
                             if design::menu_item(ui, self.i18n.t("backup.title"), false, false)
                                 .clicked()
                             {

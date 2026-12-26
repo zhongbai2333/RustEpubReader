@@ -529,6 +529,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Fullscreen,
     Floating,
     Book,
     Sync,
@@ -561,6 +562,13 @@ pub fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color3
         ));
     };
     match icon {
+        Icon::Fullscreen => {
+            for x in [-1., 1.] {
+                for y in [-1., 1.] {
+                    line(&[(x * 3., y * 8.), (x * 8., y * 8.), (x * 8., y * 3.)]);
+                }
+            }
+        }
         Icon::Floating => {
             line(&[(-9., 6.), (-9., -7.), (9., -7.), (9., -2.)]);
             p.rect_filled(

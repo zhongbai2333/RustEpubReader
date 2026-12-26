@@ -14,6 +14,11 @@ pub(crate) struct ReaderChromeState {
 }
 
 impl ReaderChromeState {
+    pub(crate) fn hide(&mut self) {
+        self.active = true;
+        self.visible = false;
+        self.hover_since = None;
+    }
     pub(crate) fn reveal(&mut self, now: f64) {
         self.active = true;
         self.visible = true;
@@ -57,12 +62,11 @@ pub(crate) fn center_click(rect: egui::Rect, pos: egui::Pos2) -> bool {
 
 impl ReaderApp {
     pub(crate) fn render_reader_chrome(&mut self, ctx: &egui::Context) {
-        let (now, pointer, focused, reveal_key, pointer_down) = ctx.input(|i| {
+        let (now, pointer, focused, pointer_down) = ctx.input(|i| {
             (
                 i.time,
                 i.pointer.hover_pos(),
                 i.focused,
-                i.key_pressed(egui::Key::F6),
                 i.pointer.any_down(),
             )
         });
@@ -75,6 +79,10 @@ impl ReaderApp {
         {
             self.reader_chrome.update(now, false, false, false);
             return;
+        }
+
+        if !self.reader_chrome.active && ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+            self.reader_chrome.hide();
         }
 
         // Overlay the full page, including its upper margin. No invisible panel
@@ -125,9 +133,7 @@ impl ReaderApp {
         self.reader_chrome.update(
             now,
             true,
-            hover_reveal
-                || reveal_key
-                || ctx.memory(|m| m.is_popup_open(egui::Id::new("reader_quick_menu"))),
+            hover_reveal || ctx.memory(|m| m.is_popup_open(egui::Id::new("reader_quick_menu"))),
             over_bar || over_return || tools_busy || (focused && pointer_down),
         );
         if !tools_busy && (self.page_curl.busy() || self.page_transition.is_some()) {

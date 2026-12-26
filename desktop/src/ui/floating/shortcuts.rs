@@ -1,55 +1,16 @@
 use super::FloatingReader;
 use eframe::egui::{self, Key};
-use global_hotkey::{
-    hotkey::{Code, HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager,
-};
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager};
 use std::time::{Duration, Instant};
 
-pub(super) fn ctrl_alt(code: Code) -> HotKey {
-    HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), code)
-}
+use crate::app::shortcuts::{hotkey, Action, Bindings};
 
 pub(super) fn default_hide_key() -> HotKey {
-    ctrl_alt(Code::KeyH)
-}
-
-pub(super) fn shortcut_label(key: HotKey) -> String {
-    let mut parts = Vec::new();
-    for (modifier, name) in [
-        (Modifiers::CONTROL, "Ctrl"),
-        (Modifiers::ALT, "Alt"),
-        (Modifiers::SHIFT, "Shift"),
-        (Modifiers::META, "Cmd"),
-    ] {
-        if key.mods.contains(modifier) {
-            parts.push(name);
-        }
-    }
-    let code = key.key.to_string();
-    parts.push(code.trim_start_matches("Key").trim_start_matches("Digit"));
-    parts.join(" + ")
+    Action::Hide.default_key()
 }
 
 pub(super) fn recorded_shortcut(key: Key, modifiers: egui::Modifiers) -> Option<HotKey> {
-    let name = key.name();
-    let function = name
-        .strip_prefix('F')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=12).contains(&n));
-    if !function
-        && !(name.len() == 1
-            && name.as_bytes()[0].is_ascii_alphanumeric()
-            && (modifiers.ctrl || modifiers.alt || modifiers.mac_cmd))
-    {
-        return None;
-    }
-    let mut mods = Modifiers::empty();
-    mods.set(Modifiers::CONTROL, modifiers.ctrl);
-    mods.set(Modifiers::ALT, modifiers.alt);
-    mods.set(Modifiers::SHIFT, modifiers.shift);
-    mods.set(Modifiers::META, modifiers.mac_cmd);
-    Some(HotKey::new(Some(mods), name.parse::<HotKey>().ok()?.key))
+    hotkey(key, modifiers).filter(|&key| Action::Hide.accepts(key))
 }
 
 // The window and the system can both report the same keystroke. Pair only
@@ -93,7 +54,7 @@ pub(super) struct Shortcuts {
 }
 
 impl Shortcuts {
-    pub(super) fn new(hide: HotKey) -> Option<Self> {
+    pub(super) fn new(hide: HotKey, bindings: &Bindings) -> Option<Self> {
         if cfg!(test) {
             return None;
         }
@@ -102,8 +63,9 @@ impl Shortcuts {
             return None;
         }
         let manager = GlobalHotKeyManager::new().ok()?;
-        let keys = [ctrl_alt(Code::ArrowLeft), ctrl_alt(Code::ArrowRight), hide]
+        let keys = [Action::GlobalPrevious, Action::GlobalNext, Action::Hide]
             .into_iter()
+            .filter_map(|a| bindings.get(a, hide))
             .filter(|&key| manager.register(key).is_ok())
             .collect();
         while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
@@ -143,9 +105,13 @@ impl FloatingReader {
     pub(super) fn change_shortcut(&mut self, key: HotKey) {
         self.recording = false;
         if self
-            .shortcuts
-            .as_mut()
-            .is_some_and(|s| s.replace_hide(self.style.hide_key, key))
+            .bindings
+            .conflict(Action::Hide, key, self.style.hide_key)
+            .is_none()
+            && self
+                .shortcuts
+                .as_mut()
+                .is_some_and(|s| s.replace_hide(self.style.hide_key, key))
         {
             self.style.hide_key = key;
             self.shortcut_error = None;

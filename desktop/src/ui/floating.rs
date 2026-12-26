@@ -1,23 +1,20 @@
 //! A compact presentation of the open book. Positions use EPUB scalar offsets,
 //! never the temporary line or page numbers of the floating viewport.
 use super::{reader_images, reader_navigation::ReaderLocation as Point};
+use crate::app::shortcuts::{shortcut_label, Action, Bindings, FLOATING};
 use crate::app::{AppView, ReaderApp};
 use eframe::egui::{self, vec2, Color32, Key, ViewportCommand as Cmd};
-use global_hotkey::{
-    hotkey::{Code, HotKey},
-    GlobalHotKeyEvent, HotKeyState,
-};
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, HotKeyState};
 use reader_core::{epub::ContentBlock, floating::PageTiming};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use {crate::app::shortcuts::ctrl_alt, global_hotkey::hotkey::Code};
 
 mod shortcuts;
-use shortcuts::{
-    ctrl_alt, default_hide_key, pressed_key, recorded_shortcut, shortcut_label, HidePress,
-    Shortcuts,
-};
+use shortcuts::{default_hide_key, pressed_key, recorded_shortcut, HidePress, Shortcuts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Drawer {
@@ -163,6 +160,7 @@ pub(crate) struct FloatingReader {
     original_placement: Option<objc2_app_kit::NSViewLayerContentsPlacement>,
     layout: Option<ChapterLayout>,
     pinned: bool,
+    bindings: Bindings,
     shortcuts: Option<Shortcuts>,
     hide_press: HidePress,
     recording: bool,
@@ -761,8 +759,13 @@ impl FloatingReader {
                 let message = self.shortcut_error.or_else(|| {
                     if self.shortcuts.is_some() && !self.available(self.style.hide_key) {
                         Some("floating.shortcut_busy")
-                    } else if !self.available(ctrl_alt(Code::ArrowLeft))
-                        || !self.available(ctrl_alt(Code::ArrowRight))
+                    } else if [Action::GlobalPrevious, Action::GlobalNext]
+                        .iter()
+                        .any(|&action| {
+                            self.bindings
+                                .get(action, self.style.hide_key)
+                                .is_some_and(|key| !self.available(key))
+                        })
                     {
                         Some("floating.keys")
                     } else {
@@ -957,11 +960,13 @@ impl ReaderApp {
             return;
         }
         let info = ctx.input(|i| i.viewport().clone());
+        let fullscreen = info.fullscreen.unwrap_or(false);
+        let windowed = self.keyboard.windowed.filter(|_| fullscreen);
         self.floating = Some(FloatingReader {
-            original: ctx.screen_rect().size(),
-            position: info.outer_rect.map(|r| r.min),
-            maximized: info.maximized.unwrap_or(false),
-            fullscreen: info.fullscreen.unwrap_or(false),
+            original: windowed.map_or_else(|| ctx.screen_rect().size(), |w| w.size),
+            position: windowed.map_or_else(|| info.outer_rect.map(|r| r.min), |w| w.position),
+            maximized: windowed.map_or_else(|| info.maximized.unwrap_or(false), |w| w.maximized),
+            fullscreen,
             style: FloatingStyle {
                 font: self.floating_style.font.clamp(12., 34.),
                 speed: self.floating_style.speed.clamp(120, 900),
@@ -978,7 +983,8 @@ impl ReaderApp {
             stealth: false,
             gain: 1.,
             drawer: None,
-            shortcuts: Shortcuts::new(self.floating_style.hide_key),
+            bindings: self.keyboard.bindings.clone(),
+            shortcuts: Shortcuts::new(self.floating_style.hide_key, &self.keyboard.bindings),
             hide_press: HidePress::default(),
             recording: false,
             shortcut_error: None,
@@ -1162,7 +1168,13 @@ impl ReaderApp {
         }
         let mut direction = 0;
         let mut exit = !recording && ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut preview = !recording && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::R));
+        let local =
+            if !recording && !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open()) {
+                f.bindings.matching(ctx, f.style.hide_key, FLOATING)
+            } else {
+                None
+            };
+        let mut preview = local == Some(Action::Preview);
         if exit && f.hidden {
             f.set_hidden(ctx, false);
             exit = false;
@@ -1206,9 +1218,17 @@ impl ReaderApp {
                     if f.hide_press.accept(now, true) {
                         f.set_hidden(ctx, !f.hidden);
                     }
-                } else if event.id == ctrl_alt(Code::ArrowLeft).id() {
+                } else if f
+                    .bindings
+                    .get(Action::GlobalPrevious, f.style.hide_key)
+                    .is_some_and(|key| event.id == key.id() && f.available(key))
+                {
                     direction = -1;
-                } else if event.id == ctrl_alt(Code::ArrowRight).id() {
+                } else if f
+                    .bindings
+                    .get(Action::GlobalNext, f.style.hide_key)
+                    .is_some_and(|key| event.id == key.id() && f.available(key))
+                {
                     direction = 1;
                 }
             }
@@ -1838,14 +1858,16 @@ impl ReaderApp {
                         .is_some_and(|p| p.y >= rect.bottom() - 54. - extra)
                 });
         ctx.input(|i| {
-            if !recording && i.modifiers.is_none() && !menu_open {
-                if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp) {
-                    direction = -1;
+            if !recording && !menu_open {
+                match local {
+                    Some(Action::FloatPrevious | Action::PageUp) => direction = -1,
+                    Some(Action::FloatNext | Action::PageDown) => direction = 1,
+                    Some(Action::Auto) => auto = true,
+                    _ => {}
                 }
-                if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown) {
-                    direction = 1;
+                if !i.modifiers.is_none() {
+                    return;
                 }
-                auto |= i.key_pressed(Key::Space);
                 if f.preview.is_some() {
                     return;
                 }

@@ -1353,8 +1353,11 @@ impl ReaderApp {
                         ui.separator();
 
                         // Note text edit area
-                        let response = ui.add(
+                        let editor = egui::Id::new("popup_note_editor");
+                        let save = self.note_save_pressed(ui.ctx(), editor);
+                        ui.add(
                             egui::TextEdit::multiline(&mut self.editing_note_buf)
+                                .id(editor)
                                 .margin(super::design::Geometry::CARD_INSET)
                                 .desired_rows(3)
                                 .desired_width(300.0)
@@ -1363,12 +1366,7 @@ impl ReaderApp {
 
                         // Save button
                         ui.horizontal(|ui| {
-                            if ui.button(self.i18n.t("context.save_note")).clicked()
-                                || (response.lost_focus()
-                                    && ui.input(|i| {
-                                        i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl
-                                    }))
-                            {
+                            if ui.button(self.i18n.t("context.save_note")).clicked() || save {
                                 if let Some(id) = self.book_config.as_ref().map(|c| c.id.clone()) {
                                     match reader_core::annotations::save_note(
                                         &self.data_dir,

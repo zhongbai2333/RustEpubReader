@@ -123,7 +123,7 @@ fn menu_action(
 }
 
 impl ReaderApp {
-    fn reader_menu_action(&mut self, ctx: &egui::Context, action: &str) {
+    pub(crate) fn reader_menu_action(&mut self, ctx: &egui::Context, action: &str) {
         match action {
             "sync" => {
                 if self.github_sync_enabled {
@@ -175,6 +175,44 @@ impl ReaderApp {
         self.appearance_linkage
             .toggle_reading(self.system_appearance_dark, None);
     }
+    pub(crate) fn return_to_library(&mut self, ctx: &egui::Context) {
+        self.close_book_presentation();
+        self.show_review_panel = false;
+        self.review_panel_chapter = None;
+        self.review_panel_anchor = None;
+        self.review_panel_just_opened = false;
+        self.review_panel_scroll_offset = None;
+        self.show_settings = false;
+        self.show_csc_settings = false;
+        self.show_search = false;
+        self.show_annotations = false;
+        ctx.memory_mut(|m| m.close_popup());
+    }
+    fn is_bookmarked(&self) -> bool {
+        self.book_config.as_ref().is_some_and(|cfg| {
+            cfg.bookmarks
+                .iter()
+                .any(|b| b.chapter == self.current_chapter && b.block == self.current_block)
+        })
+    }
+    pub(crate) fn toggle_bookmark(&mut self) {
+        let bookmarked = self.is_bookmarked();
+        if let Some(cfg) = &mut self.book_config {
+            if bookmarked {
+                cfg.bookmarks
+                    .retain(|b| b.chapter != self.current_chapter || b.block != self.current_block);
+            } else {
+                cfg.bookmarks.push(reader_core::library::Bookmark {
+                    chapter: self.current_chapter,
+                    block: self.current_block,
+                    created_at: reader_core::now_secs(),
+                });
+            }
+            if let Err(error) = cfg.save(&self.data_dir) {
+                self.error_msg = Some(error.to_string());
+            };
+        }
+    }
     pub fn render_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = Palette::new(self.dark_mode);
         ui.horizontal(|ui| {
@@ -187,17 +225,7 @@ impl ReaderApp {
             )
             .clicked()
             {
-                self.close_book_presentation();
-                self.show_review_panel = false;
-                self.review_panel_chapter = None;
-                self.review_panel_anchor = None;
-                self.review_panel_just_opened = false;
-                self.review_panel_scroll_offset = None;
-                self.show_settings = false;
-                self.show_csc_settings = false;
-                self.show_search = false;
-                self.show_annotations = false;
-                ui.memory_mut(|m| m.close_popup());
+                self.return_to_library(ui.ctx());
             }
             let title_width = (ui.available_width() - 52.).max(0.);
             ui.allocate_ui_with_layout(
@@ -234,11 +262,7 @@ impl ReaderApp {
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let bookmarked = self.book_config.as_ref().is_some_and(|cfg| {
-                    cfg.bookmarks
-                        .iter()
-                        .any(|b| b.chapter == self.current_chapter && b.block == self.current_block)
-                });
+                let bookmarked = self.is_bookmarked();
                 let label = self
                     .i18n
                     .t(if bookmarked {
@@ -248,22 +272,7 @@ impl ReaderApp {
                     })
                     .to_string();
                 if circle_button(ui, Icon::Bookmark, &label, bookmarked, p).clicked() {
-                    if let Some(cfg) = &mut self.book_config {
-                        if bookmarked {
-                            cfg.bookmarks.retain(|b| {
-                                b.chapter != self.current_chapter || b.block != self.current_block
-                            });
-                        } else {
-                            cfg.bookmarks.push(reader_core::library::Bookmark {
-                                chapter: self.current_chapter,
-                                block: self.current_block,
-                                created_at: reader_core::now_secs(),
-                            });
-                        }
-                        if let Err(error) = cfg.save(&self.data_dir) {
-                            self.error_msg = Some(error.to_string());
-                        };
-                    }
+                    self.toggle_bookmark();
                 }
             });
         });
@@ -351,6 +360,18 @@ impl ReaderApp {
                                 ui.ctx().data_mut(|d| d.insert_temp(more_id, false));
                             }
                             ui.separator();
+                            if menu_action(ui, Icon::Fullscreen, &self.fullscreen_label(), false, p)
+                                .clicked()
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                                self.toggle_fullscreen(ui.ctx());
+                            }
+                            if menu_action(ui, Icon::Settings, self.i18n.t("keys.title"), false, p)
+                                .clicked()
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                                self.open_shortcut_editor();
+                            }
                             let syncing = self.cloud_sync.is_syncing();
                             if ui
                                 .add_enabled_ui(!syncing, |ui| {

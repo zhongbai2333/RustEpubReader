@@ -59,6 +59,9 @@ impl ReaderApp {
                             .hint_text(self.i18n.t("search.placeholder"))
                             .desired_width(ui.available_width() - 100.0),
                     );
+                    if std::mem::take(&mut self.keyboard.focus_search) {
+                        resp.request_focus();
+                    }
                     if resp.changed() {
                         self.search_task = None;
                         self.search_results.clear();

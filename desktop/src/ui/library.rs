@@ -294,13 +294,16 @@ impl ReaderApp {
                         - 90.
                         - 2. * ui.spacing().item_spacing.x)
                         .max(80.);
-                    ui.add_sized(
+                    let resp = ui.add_sized(
                         [search_width, design::Geometry::CONTROL_HEIGHT],
                         super::design::text_edit(&mut self.library_query)
                             .hint_text(self.i18n.t("ui.search_books"))
                             .vertical_align(egui::Align::Center)
                             .desired_width(search_width),
                     );
+                    if std::mem::take(&mut self.keyboard.focus_search) {
+                        resp.request_focus();
+                    }
                     egui::ComboBox::from_id_salt("library_sort")
                         .width(sort_width)
                         .selected_text(sort_label)

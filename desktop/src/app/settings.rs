@@ -20,6 +20,10 @@ pub(super) struct AppSettings {
     pub(super) css_policy: reader_core::epub::native::CssPolicy,
     #[serde(default, deserialize_with = "optional_appearance_setting")]
     floating_style: Option<crate::ui::floating::FloatingStyle>,
+    #[serde(default, deserialize_with = "optional_appearance_setting")]
+    shortcuts: Option<super::shortcuts::Bindings>,
+    #[serde(default, deserialize_with = "optional_appearance_setting")]
+    fullscreen_hint_seen: Option<bool>,
     pub(super) font_size: f32,
     #[serde(default, deserialize_with = "optional_appearance_setting")]
     pub(super) reader_introduction_seen: Option<bool>,
@@ -180,6 +184,8 @@ impl AppSettings {
             scripts_enabled: app.scripts_enabled,
             css_policy: app.css_policy,
             floating_style: Some(app.floating_style),
+            shortcuts: Some(app.keyboard.bindings.clone()),
+            fullscreen_hint_seen: Some(app.keyboard.fullscreen_seen),
             font_size: app.font_size,
             reader_introduction_seen: Some(app.reader_introduction_seen),
             dark_mode: app.dark_mode,
@@ -236,6 +242,9 @@ impl AppSettings {
         app.library_list_mode = self.library_list_mode;
         app.library_sort_title = self.library_sort_title;
         app.floating_style = self.floating_style.unwrap_or_default();
+        app.keyboard.bindings = self.shortcuts.clone().unwrap_or_default();
+        app.keyboard.bindings.validate(app.floating_style.hide_key);
+        app.keyboard.fullscreen_seen = self.fullscreen_hint_seen.unwrap_or(false);
         app.font_size = self.font_size.clamp(12.0, 40.0);
         app.reader_introduction_seen = self
             .reader_introduction_seen

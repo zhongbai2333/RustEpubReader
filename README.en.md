@@ -35,6 +35,22 @@ EPUB styles, media, and scripts have documented limits. Shared text coordinates 
 
 Platform-specific entries and unfinished integrations are listed in the [platform capability audit](docs/PLATFORM_PARITY.md). A visible configuration field does not by itself establish a working feature.
 
+### Desktop shortcuts
+
+Press **F11** on Windows or Linux, or **Control + Command + F** on macOS, to toggle full screen. You can also use Settings in the library or More actions in the reading menu. Move the pointer to the top of the page, click the center or press F6 to reveal the toolbar. Esc dismisses menus and dialogs before leaving full screen.
+
+Open Keyboard shortcuts from either menu or press **Ctrl + Shift + K** (Command + Shift + K on macOS). Click a binding and press the new keys. Esc cancels recording. Changes save automatically. Clear or reset individual bindings, or confirm a reset of all groups. The main window and floating reader can reuse keys. The shortcut for restoring a hidden floating window can be changed or reset but cannot be cleared.
+
+| Common actions | Windows / Linux | macOS |
+| --- | --- | --- |
+| Open a book, search library or book | Ctrl + O, Ctrl + F | ⌘ + O, ⌘ + F |
+| Turn page (chapter in scroll mode) | ← / → | ← / → |
+| Change chapter | Ctrl + ← / → | ⌘ + ← / → |
+| Contents, toggle bookmark | Ctrl + T, Ctrl + D | ⌘ + T, ⌘ + D |
+| Bookmarks and notes, save a note while editing | Ctrl + Shift + B, Ctrl + Enter | ⌘ + Shift + B, Ctrl + Enter |
+| Read-aloud bar, floating reader | Ctrl + Shift + R, Ctrl + Shift + P | ⌘ + Shift + R, ⌘ + Shift + P |
+| Return to library | Ctrl + L | ⌘ + L |
+
 ### Book categories
 
 Desktop, Android and iOS support device-local, single-level categories. Create, rename or delete categories, assign individual or selected books, and combine category filters with search, sorting and grid/list views. Categories are included in local backups; they are not synchronized through GitHub or LAN sharing.

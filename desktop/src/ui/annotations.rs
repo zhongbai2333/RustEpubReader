@@ -134,6 +134,7 @@ fn note_editor(ui: &mut egui::Ui, buffer: &mut String, save_label: &str) -> egui
         ui.add_sized(
             [width, height],
             egui::TextEdit::multiline(buffer)
+                .id(egui::Id::new("panel_note_editor"))
                 .desired_rows(3)
                 .desired_width(width),
         );
@@ -502,7 +503,8 @@ impl ReaderApp {
                                         if excerpt_label(ui,&preview,false,true).on_hover_text(self.i18n.t("annotations.open_location")).clicked() {action=Some(PanelAction::Jump(super::reader_navigation::ReaderLocation{chapter:highlight.chapter,block:highlight.start_block,char_offset:highlight.start_offset}));}
                                         if editing {
                                             let label=self.i18n.t(if concurrent {"annotations.save_merge"} else {"common.save"}).to_owned();
-                                            if note_editor(ui,&mut self.editing_note_buf,&label).clicked() {action=Some(PanelAction::Save(highlight.id.clone()));}
+                                            let save = self.note_save_pressed(ui.ctx(), egui::Id::new("panel_note_editor"));
+                                            if note_editor(ui,&mut self.editing_note_buf,&label).clicked() || save {action=Some(PanelAction::Save(highlight.id.clone()));}
                                             if ui.small_button(self.i18n.t("common.cancel")).clicked() {action=Some(PanelAction::CancelEdit);}
                                         } else if let Some(note)=&note {
                                             if bounded_label(ui,note,1,false,true).on_hover_text(self.i18n.t("annotations.edit_note")).clicked() && self.editing_note_id.is_none() {action=Some(PanelAction::Edit(highlight.id.clone()));}
