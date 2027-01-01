@@ -45,6 +45,7 @@ Open Keyboard shortcuts from either menu or press **Ctrl + Shift + K** (Command 
 | --- | --- | --- |
 | Open a book, search library or book | Ctrl + O, Ctrl + F | ⌘ + O, ⌘ + F |
 | Turn page (chapter in scroll mode) | ← / → | ← / → |
+| Increase or decrease font size over the text (except in Classic mode) | Ctrl + wheel ↑ / ↓ | ⌘ + wheel ↑ / ↓ |
 | Change chapter | Ctrl + ← / → | ⌘ + ← / → |
 | Contents, toggle bookmark | Ctrl + T, Ctrl + D | ⌘ + T, ⌘ + D |
 | Bookmarks and notes, save a note while editing | Ctrl + Shift + B, Ctrl + Enter | ⌘ + Shift + B, Ctrl + Enter |

@@ -45,6 +45,7 @@ Windows 和 Linux 按 **F11** 切换全屏，macOS 按 **Control + Command + F**
 | --- | --- | --- |
 | 打开新书、搜索书库或书内文字 | Ctrl + O、Ctrl + F | ⌘ + O、⌘ + F |
 | 翻页（滚动模式下切章） | ← / → | ← / → |
+| 在正文区调大或调小字号（经典排版除外） | Ctrl + 滚轮 ↑ / ↓ | ⌘ + 滚轮 ↑ / ↓ |
 | 切换章节 | Ctrl + ← / → | ⌘ + ← / → |
 | 目录、添加或移除书签 | Ctrl + T、Ctrl + D | ⌘ + T、⌘ + D |
 | 书签与批注、保存编辑中的笔记 | Ctrl + Shift + B、Ctrl + Enter | ⌘ + Shift + B、Ctrl + Enter |
