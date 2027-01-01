@@ -167,6 +167,38 @@ impl ReaderApp {
         Ok(())
     }
 
+    fn handle_font_wheel(&mut self, ui: &egui::Ui) -> bool {
+        let steps = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .map(|event| match event {
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta,
+                        modifiers,
+                    } if modifiers.command_only() => delta.y,
+                    _ => 0.,
+                })
+                .sum::<f32>()
+        });
+        if steps == 0. {
+            return false;
+        }
+        let size = (self.font_size + steps).clamp(12., 40.);
+        if self.css_policy != reader_core::epub::native::CssPolicy::Publisher
+            && size != self.font_size
+        {
+            self.cancel_page_turn();
+            self.font_size = size;
+            self.pending_restore_block = Some(self.current_block);
+            self.reader_navigation.restored_locator = Some(self.reader_location());
+            self.pages_dirty = true;
+        }
+        // At a size limit the same gesture must not turn the page.
+        true
+    }
+
     pub fn render_reader(&mut self, ui: &mut egui::Ui) {
         if let Err(error) = self.prepare_reader_chapters(self.current_chapter) {
             self.error_msg = Some(error);
@@ -228,6 +260,8 @@ impl ReaderApp {
         };
 
         let full_rect = ui.available_rect_before_wrap();
+        let over_page = ui.rect_contains_pointer(full_rect);
+        let font_wheel = over_page && self.handle_font_wheel(ui);
         super::reader_images::configure(
             self.book.as_ref(),
             full_rect.height(),
@@ -328,12 +362,11 @@ impl ReaderApp {
                     );
                 }
             }
-            let scroll_delta =
-                if self.scroll_mode && ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
-                    ui.input(|i| i.raw_scroll_delta.y)
-                } else {
-                    0.
-                };
+            let scroll_delta = if self.scroll_mode && over_page && !font_wheel {
+                ui.input(|i| i.raw_scroll_delta.y)
+            } else {
+                0.
+            };
             if scroll_delta != 0. {
                 self.tts_detach_view();
             }
@@ -401,7 +434,9 @@ impl ReaderApp {
                 let programmed_scroll = self.scroll_to_top
                     || scroll_adjustment != 0.
                     || self.pending_restore_block.is_some();
-                let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false; 2]);
+                let mut scroll_area = egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .animated(!font_wheel);
                 if self.scroll_to_top {
                     scroll_area = scroll_area.vertical_scroll_offset(0.0);
                     self.scroll_to_top = false;
@@ -464,6 +499,12 @@ impl ReaderApp {
                                 self.pending_restore_block = None;
                             }
                         });
+                        if font_wheel {
+                            // Apply the new text position before painting the resized page.
+                            self.pending_restore_block = None;
+                            ui.ctx()
+                                .request_discard("restore position after resizing text");
+                        }
                     }
                 });
                 let viewport = scroll_output.inner_rect;
@@ -540,7 +581,7 @@ impl ReaderApp {
                                 .layer_id_at(pos)
                                 .is_none_or(|layer| layer.order <= ui.layer_id().order)
                     });
-                    if pointer_in_page {
+                    if pointer_in_page && !font_wheel {
                         let scroll = ui.input(|i| i.raw_scroll_delta.y);
                         if scroll < -30.0 {
                             action_next_page = true;

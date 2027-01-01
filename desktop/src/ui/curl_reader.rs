@@ -1226,8 +1226,8 @@ mod integration_tests {
         size: egui::Vec2,
         events: Vec<egui::Event>,
         focused: bool,
-    ) {
-        let _ = ctx.run(
+    ) -> egui::FullOutput {
+        ctx.run(
             egui::RawInput {
                 time: Some(t),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -1238,11 +1238,70 @@ mod integration_tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| app.render_reader(ui));
             },
-        );
+        )
     }
     fn pos(app: &ReaderApp) -> (usize, usize, usize) {
         (app.current_chapter, app.current_page, app.current_block)
     }
+
+    fn wheel(y: f32, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(egui::pos2(400., 300.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0., y),
+                modifiers,
+            },
+        ]
+    }
+
+    #[test]
+    fn font_wheel_preserves_the_reading_position_in_both_modes() {
+        let (_dir, mut app, ctx) = setup();
+        let size = egui::vec2(800., 600.);
+        let zoom = |y| wheel(y, egui::Modifiers::COMMAND);
+        app.font_size = 16.;
+        frame(&mut app, &ctx, 0., size, vec![], true);
+        app.current_block = 6;
+        app.current_char_offset = 12;
+        let start = app.reader_location();
+        frame(&mut app, &ctx, 1., size, zoom(1.), true);
+        assert_eq!(app.font_size, 17.);
+        assert_eq!(app.reader_location(), start);
+        assert!(app.visible_page_contains_block(start.block));
+        assert!(!app.page_curl.busy());
+
+        app.scroll_mode = true;
+        let output = frame(&mut app, &ctx, 2., size, zoom(-2.), true);
+        assert_eq!(app.font_size, 15.);
+        assert_eq!(app.reader_location(), start);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().starts_with("0.6 ")
+                && shape.clip_rect.intersects(text.visual_bounding_rect())
+        )));
+    }
+
+    #[test]
+    fn font_wheel_respects_limits_and_publisher_style_without_turning_pages() {
+        let (_dir, mut app, ctx) = setup();
+        let size = egui::vec2(800., 600.);
+        let zoom = |y| wheel(y, egui::Modifiers::COMMAND);
+        frame(&mut app, &ctx, 0., size, vec![], true);
+        frame(&mut app, &ctx, 1., size, zoom(40.), true);
+        assert_eq!(app.font_size, 40.);
+        frame(&mut app, &ctx, 2., size, zoom(-40.), true);
+        assert_eq!(app.font_size, 12.);
+        frame(&mut app, &ctx, 3., size, zoom(-1.), true);
+        assert!(!app.page_curl.busy());
+        app.css_policy = reader_core::epub::native::CssPolicy::Publisher;
+        frame(&mut app, &ctx, 4., size, zoom(1.), true);
+        assert_eq!(app.font_size, 12.);
+        assert!(!app.page_curl.busy());
+        let plain = wheel(-1., egui::Modifiers::NONE);
+        frame(&mut app, &ctx, 5., size, plain, true);
+        assert!(app.page_curl.busy());
+    }
+
     #[test]
     fn coalesced_body_drag_selects_text_instead_of_becoming_a_click() {
         let (_dir, mut app, ctx) = setup();
